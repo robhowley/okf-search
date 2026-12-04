@@ -9,7 +9,7 @@
     "test": "pnpm build && pnpm test:prepare-core && pnpm -r test && pnpm test:demo",
     "test:demo": "vitest run test/demo.test.ts",
     "test:prepare-core": "cargo test --locked --manifest-path crates/okf-prepare-core/Cargo.toml",
-    "test:release-workflow": "node --test scripts/release-publication.test.mjs packages/okf-search-native/tests/ci-contract.test.mjs packages/okf-search-native/tests/verify-release-artifacts.test.mjs",
+    "test:release-workflow": "node --test scripts/changelog-policy.test.mjs scripts/release-publication.test.mjs packages/okf-search-native/tests/ci-contract.test.mjs packages/okf-search-native/tests/verify-release-artifacts.test.mjs",
     "typecheck": "pnpm build && pnpm -r typecheck"
   },
   "devDependencies": {
