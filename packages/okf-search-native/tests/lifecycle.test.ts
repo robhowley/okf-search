@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { NativeOkfSearch } from "../native.cjs";
+import type { PreparedDocument } from "../native.cjs";
 import { createOkfSearch, OkfError } from "../src/index.js";
 
 function concept(metadata: string, body = "body"): string {
@@ -15,6 +16,40 @@ function thrownBy(call: () => unknown): unknown {
   }
   throw new Error("Expected call to throw");
 }
+
+describe("prepared annotation lifecycle", () => {
+  it("refreshes all eight fields through empty construction, replacement, removal, and reinsertion", () => {
+    const index = NativeOkfSearch.fromPrepared([]);
+    const document = (term: string): PreparedDocument => ({
+      documentId: "prepared", path: "prepared.md", type: term,
+      conformance: "strict", diagnostics: [], title: term, tags: [term],
+      status: "stable", stalenessClassified: true, trustTier: "unverified",
+      resource: term, description: term, sourceText: term,
+      sections: [{ sectionId: "prepared#root", headingPath: term, text: term,
+        startLine: 7, endLine: 9 }],
+    });
+    const fields = ["sources", "type", "tags", "description", "resource", "heading", "body", "title"] as const;
+    const options = { fields: [...fields], fuzzy: false };
+    expect(index.search("before", options)).toEqual([]);
+    index.ingestPrepared(document("before"));
+    expect(index.search("before", options)[0]!.matchedFields).toEqual(fields);
+    index.ingestPrepared(document("after"));
+    expect(index.search("before", options)).toEqual([]);
+    expect(index.search("after", options)).toEqual([{
+      documentId: "prepared", path: "prepared.md", title: "after",
+      sectionId: "prepared#root", headingPath: "after", startLine: 7, endLine: 9,
+      score: expect.any(Number), conformance: "strict", matchedFields: [...fields], snippet: "after",
+    }]);
+    expect(index.removeDocument("absent")).toBe(false);
+    expect(index.search("after", options)[0]!.matchedFields).toEqual(fields);
+    expect(index.removeDocument("prepared")).toBe(true);
+    expect(index.search("after", options)).toEqual([]);
+    expect(index.removeDocument("prepared")).toBe(false);
+    index.ingestPrepared(document("reinserted"));
+    expect(index.search("after", options)).toEqual([]);
+    expect(index.search("reinserted", options)[0]!.matchedFields).toEqual(fields);
+  });
+});
 
 describe("friendly root lifecycle", () => {
   it("creates an empty mutable handle", () => {

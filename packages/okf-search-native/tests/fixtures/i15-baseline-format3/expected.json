@@ -1,0 +1,129 @@
+{
+  "baseline": "297d1ba920f2b1d7479d39d09f39215cdfa5b0e1",
+  "packageVersion": "0.7.1",
+  "generatedAt": "2026-12-04T04:38:41.899Z",
+  "format": 3,
+  "compatibility": "schema=2;analyzer=1;preparation=1;tantivy=0.26.1",
+  "cacheSha256": "a48d2b72cbf88eb0fb0686c9024105b13109e0381215324dd70408abe7d23bd6",
+  "addonSha256": "88f845f466586530356e6863599c289bac82295f3a5b494e4be402d34630a977",
+  "documents": [
+    {
+      "path": "strict.md",
+      "markdown": "---\ntype: note\ntitle: Baseline title\ntags: [archived]\nstatus: stable\n---\n# Archive\noldcachemarker stable text\n"
+    },
+    {
+      "path": "degraded.md",
+      "markdown": "---\ntype: guide\nstatus: future\n---\ndegradedcachemarker text\n"
+    },
+    {
+      "path": "empty.md",
+      "markdown": "---\ntype: empty\n---\n"
+    }
+  ],
+  "logical": {
+    "documents": {
+      "total": 3,
+      "strict": 2,
+      "degraded": 1
+    },
+    "types": [
+      {
+        "type": "empty",
+        "documentCount": 1
+      },
+      {
+        "type": "guide",
+        "documentCount": 1
+      },
+      {
+        "type": "note",
+        "documentCount": 1
+      }
+    ],
+    "statuses": {
+      "draft": 0,
+      "stable": 2,
+      "deprecated": 0,
+      "unclassified": 1
+    },
+    "trustTiers": {
+      "unverified": 3,
+      "machineConfirmed": 0,
+      "humanReviewed": 0,
+      "unclassified": 0
+    }
+  },
+  "types": [
+    "empty",
+    "guide",
+    "note"
+  ],
+  "degraded": [
+    {
+      "documentId": "degraded",
+      "path": "degraded.md",
+      "diagnostics": [
+        {
+          "code": "ERR_OKF_FIELD",
+          "path": "degraded.md",
+          "field": "status",
+          "message": "Invalid OKF field: degraded.md (status)"
+        }
+      ]
+    }
+  ],
+  "queries": [
+    {
+      "query": "oldcachemarker",
+      "options": {
+        "fields": [
+          "body"
+        ],
+        "fuzzy": false,
+        "match": "all"
+      },
+      "hits": [
+        {
+          "documentId": "strict",
+          "title": "Baseline title",
+          "sectionId": "strict#archive",
+          "conformance": "strict",
+          "matchedFields": [
+            "body"
+          ],
+          "headingPath": "Archive",
+          "path": "strict.md",
+          "startLine": 7,
+          "endLine": 8,
+          "snippet": "oldcachemarker stable text"
+        }
+      ]
+    },
+    {
+      "query": "degradedcachemarker",
+      "options": {
+        "fields": [
+          "body"
+        ],
+        "fuzzy": false,
+        "match": "all"
+      },
+      "hits": [
+        {
+          "documentId": "degraded",
+          "title": "Degraded",
+          "sectionId": "degraded#root",
+          "conformance": "degraded",
+          "matchedFields": [
+            "body"
+          ],
+          "headingPath": "Degraded",
+          "path": "degraded.md",
+          "startLine": 5,
+          "endLine": 5,
+          "snippet": "degradedcachemarker text"
+        }
+      ]
+    }
+  ]
+}

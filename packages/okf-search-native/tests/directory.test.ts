@@ -31,6 +31,26 @@ afterEach(async () => {
 });
 
 describe("openOkf", () => {
+  it("keeps annotations current after directory construction and raw mutations", async () => {
+    const root = await directory({
+      "nested/guide.md": "---\ntype: guide\ntitle: harbor\ntags: [harbor]\n---\nharbor\n",
+    });
+    const index = await openOkf(root);
+    const options = { fields: ["tags", "body", "title"], fuzzy: false } as const;
+    expect(index.search("harbor", options)[0]!.matchedFields).toEqual(["tags", "body", "title"]);
+    index.ingest({
+      path: "nested/guide.md",
+      markdown: "---\ntype: guide\ntitle: quartz\ntags: [quartz]\n---\nquartz\n",
+    });
+    expect(index.search("harbor", options)).toEqual([]);
+    expect(index.search("quartz", options)[0]!.matchedFields).toEqual(["tags", "body", "title"]);
+    expect(index.remove("nested/guide.md")).toBe(true);
+    expect(index.search("quartz", options)).toEqual([]);
+    expect(index.remove("nested/guide.md")).toBe(false);
+    // The in-memory lifecycle never rewrites its source.
+    expect(await readFile(join(root, "nested/guide.md"), "utf8")).toContain("harbor");
+  });
+
   it("opens empty and nested directories through the raw-document path", async () => {
     const empty = await directory({});
     const emptyIndex = await openOkf(empty);
