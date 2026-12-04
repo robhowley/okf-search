@@ -10,6 +10,44 @@ pnpm --filter okf-search-native run typecheck
 pnpm --filter okf-search-native run test
 ```
 
+Run `pnpm package:check` from the repository root for the full workspace and
+packed-consumer gate. It installs dependencies and builds packages. Native
+`test` expects an already-built addon/facade and does not replace release build
+or typecheck. Keep the existing four-target source CI and packaging checks;
+Windows source CI is blocking even though Windows release-consumer checks are
+currently nonblocking.
+
+## I15 correctness checks
+
+I15 is the only production retrieval policy. Do not add legacy selectors or
+reuse the experimental reference's default configuration. Preserve native BM25
+arithmetic, same-section coverage, equal-score collapse boundaries, and the
+separate original annotation/snippet policy described in [API.md](./API.md).
+
+- `tests/root-contract.test.ts` checks complete synthetic hits, custom field
+  multipliers, stopwords, duplicate occurrences, scalar-length fuzzy boundaries,
+  retrieval/annotation disagreements, and prefix-equivalent limits 1/2/5/10/100.
+- `tests/lifecycle.test.ts`, `tests/directory.test.ts`, and
+  `tests/persistence.test.ts` exercise public construction and mutation routes,
+  all-field annotations, and baseline-cache reuse with missing source files.
+- Native tests cover query/statistics composition, fused-score arithmetic,
+  one-pass collection counters, snapshot guards, batched fallback, and failure
+  injection. Public lifecycle tests alone cannot prove those internal routes.
+
+For native-oracle score comparisons use
+`abs(actual - expected) <= 2e-6 + 2e-6 * abs(expected)`, without permitting reordered
+hits. Keep exact equality for focused arithmetic fixtures. Do not copy old
+ranking scores into new I15 expectations or relax unchanged annotation/snippet,
+error, validation, cache, or mutation contracts. Nine-scalar `rexxieval` at
+ratio `.2` intentionally no longer retrieves `retrieval` via two edits; use a
+term of at least ten scalars to prove two-edit retrieval. Rounded annotation
+and snippet behavior remains unchanged.
+
+The native test script explicitly enumerates TS files. Prefer adding cases to
+those files; a standalone test needs registration. Synthetic correctness and
+existing package/platform checks are required, not a historical-corpus replay,
+new benchmark harness, or numerical performance budget.
+
 ## Build output and release artifacts
 
 `napi build` generates `native.cjs`, `native.d.cts`, and the host `.node`
@@ -28,8 +66,9 @@ addons that import symbols newer than `GLIBC_2.17`.
 The package `test` command above covers persistence at three boundaries:
 
 - `tests/persistence.test.ts` checks the package facade's cache lifecycle,
-  round trips, mutation capture, corrupt-cache rejection, atomic readers, and
-  same-destination writer exclusion.
+  round trips, mutation capture, corrupt-cache rejection, atomic readers,
+  same-destination writer exclusion, and the checked-in baseline format-3 cache
+  under `tests/fixtures/i15-baseline-format3/`.
 - `tests/package-api.test.mjs` repeats cache hit, miss, fresh-process reuse,
   replacement, corruption, and child/worker writer cases through the built CJS
   package.
@@ -69,4 +108,16 @@ stored: coordinated checksum-resigned ID rewrites that remain internally
 consistent are not promised detection. The checksum is not authentication.
 Formats 1 and 2 are incompatible; there is no migration or automatic rebuild.
 
+I15 keeps format 3 and compatibility
+`schema=2;analyzer=1;preparation=1;tantivy=0.26.1`. Its forward annotation view is
+not serialized; build it from the restored searcher. Rebuild or disable it after
+every reload. Optional view construction failures use the batched fallback;
+authoritative writer/reader and stored-record failures retain existing errors.
+`indexStats().storage` remains native index-file storage, not total engine heap.
+
+The old-cache fixture was generated with the baseline 0.7.1 package at
+`297d1ba920f2b1d7479d39d09f39215cdfa5b0e1`, before I15 source/test/doc changes.
+Its `expected.json` records source inputs, inventory, diagnostics, complete
+non-score hits, and SHA-256 provenance. Never regenerate it with the new engine
+and call that an old-cache compatibility check. See its [provenance](./tests/fixtures/i15-baseline-format3/README.md).
 

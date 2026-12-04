@@ -130,10 +130,20 @@ Enable typo tolerance:
 index.search("deploymnt", { fuzzy: true });
 ```
 
-By default, searches return up to ten documents, match any query term across
-all searchable fields, and disable fuzzy matching. The final term still
-matches prefixes when it has at least three characters: `"deploy"` can match
-`"deployment"`, even with `fuzzy: false`.
+By default, searches return up to ten documents, match any retained query term
+across all searchable fields, and disable fuzzy matching. Fixed I15 ranking
+removes a frozen query-side stopword list (with a stopword-only fallback),
+keeps duplicate occurrences, and rewards full coverage within one section.
+The final retained term matches exact prefixes at three or more Unicode
+scalars: `"deploy the"` can match `"deployment"`, even with `fuzzy: false`.
+With `fuzzy: true`, whole-word retrieval allows one edit for lengths 3–9 and
+two for lengths 10+; shorter terms remain exact.
+
+This is a hard cutover, not an opt-in ranking mode. Scores and ordering change,
+but public options and hit shapes do not. `matchedFields` and snippets keep
+the original term, rounded-fuzzy, and final-original-prefix rules, so they need
+not explain retrieval scoring. Compatible format-3 caches still load without
+source files or reindexing; the annotation view is rebuilt in memory.
 
 Use `limit` to change the result count and `fields` to restrict where terms
 match. Filters also support tags, status, trust tier, staleness, and conformance.
@@ -225,8 +235,9 @@ console.log(index.listDegradedDocuments());
 
 ## Performance benchmarks
 
-Measured on 13,692 Markdown documents (59.57 MiB of source text), using the public
-`openOkf` and `search` APIs.
+These historical, pre-I15 measurements are not measurements of the current
+ranking implementation or a performance guarantee. Measured on 13,692 Markdown
+documents (59.57 MiB of source text), using the public `openOkf` and `search` APIs.
 
 ### Default search options
 
