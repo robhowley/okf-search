@@ -1,29 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Changed
-
-- Hard cutover to fixed I15 retrieval: query-side stopwords with fallback,
-  retained duplicates, weighted native BM25 expansion families, field boost
-  multipliers, and same-section full-coverage scoring. No new public options
-  or legacy ranking mode. Scores and result ordering intentionally change.
-- Whole-word fuzzy retrieval now uses scalar-length floor distance, minimum
-  length three, and radius one or two. Final-retained-term completion is exact
-  prefix only. At ratio `.2`, nine-scalar `rexxieval` no longer reaches
-  `retrieval` via two edits; terms of ten or more scalars still allow two.
-- Score sections once per search and rebuild snapshot-bound annotation
-  membership after construction, mutation, and compatible-cache restore.
-
-### Preserved
-
-- Public options/defaults/validation, hit shape, mutation/error contracts, and
-  original rounded-fuzzy/final-original-prefix annotation and snippet rules.
-  `matchedFields` and snippets are not explanations of I15 retrieval scores.
-- Format-3 cache compatibility, with no schema/analyzer/preparation migration
-  or source reconciliation. Existing compatible caches open without source
-  files; the annotation view is not serialized.
-
 ## [0.7.1](https://github.com/robhowley/okf-search/compare/okf-search-native-v0.7.0...okf-search-native-v0.7.1) (2026-09-18)
 
 
