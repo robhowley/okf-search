@@ -123,6 +123,8 @@ Try the [`okf-minisearch` browser demo](https://robhowley.com/okf-search/). It s
 
 ## Development
 
+Package `CHANGELOG.md` files are managed by Release Please; do not edit them manually.
+
 The full workspace requires Node.js `>=22.19.0`, pnpm `11.22.0`, and Rust `1.88.0`.
 
 ```sh
