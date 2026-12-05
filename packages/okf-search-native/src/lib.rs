@@ -1116,6 +1116,7 @@ thread_local! {
 struct SearchWorkCounters {
     collections: usize,
     materialization_windows: usize,
+    stored_record_reads: Vec<DocAddress>,
     forward_dispatches: usize,
     fallback_dispatches: usize,
 }
@@ -1480,12 +1481,15 @@ impl Engine {
         let top = searcher
             .search(query.as_ref(), &TopDocs::with_limit(live).order_by_score())
             .map_err(|e| native_error(e.into()))?;
+        // Tantivy 0.26.1 sorts by descending score, then DocAddress.
+        // Widen the same immutable result, loading only its newly exposed suffix.
+        let mut materialized = 0;
+        let mut candidates = Vec::with_capacity(fetch.min(top.len()));
         let selected = loop {
             #[cfg(test)]
             SEARCH_WORK.with(|work| work.borrow_mut().materialization_windows += 1);
             let has_more = top.len() > fetch;
-            let mut candidates = Vec::with_capacity(fetch.min(top.len()));
-            for (score, address) in top.iter().take(fetch).copied() {
+            for (score, address) in top.iter().take(fetch).skip(materialized).copied() {
                 let record = match read_record(&searcher, &self.fields, address) {
                     Ok(record) => record,
                     Err(EngineError::StoredInvariant(cause)) => {
@@ -1495,6 +1499,7 @@ impl Engine {
                 };
                 candidates.push(Candidate { score, record });
             }
+            materialized = fetch.min(top.len());
             let ranked = collapse(candidates);
             let enough = ranked.len() >= plan.options.limit;
             let boundary = enough.then(|| ranked[plan.options.limit - 1].score);
@@ -1508,6 +1513,8 @@ impl Engine {
             if next == fetch {
                 break ranked;
             }
+            // A discarded section cannot beat its document's retained winner later.
+            candidates = ranked;
             fetch = next;
         };
 
@@ -1816,6 +1823,8 @@ fn read_record(
     fields: &Fields,
     address: DocAddress,
 ) -> Result<Record, EngineError> {
+    #[cfg(test)]
+    SEARCH_WORK.with(|work| work.borrow_mut().stored_record_reads.push(address));
     let doc = searcher.doc::<TantivyDocument>(address)?;
     let start_line = required_u64(&doc, fields.start_line, "start_line")?;
     let end_line = required_u64(&doc, fields.end_line, "end_line")?;
@@ -4260,6 +4269,17 @@ mod tests {
                     let work = work.borrow();
                     assert_eq!(work.collections, 1);
                     assert!(work.materialization_windows >= if limit == 100 { 1 } else { 2 });
+                    assert_eq!(
+                        work.stored_record_reads.len(),
+                        engine.reader.searcher().num_docs() as usize
+                    );
+                    // Every score ties, so Tantivy's output is in DocAddress order.
+                    // Strict ordering also proves no record was read twice across windows.
+                    assert!(
+                        work.stored_record_reads
+                            .windows(2)
+                            .all(|pair| pair[0] < pair[1])
+                    );
                     assert_eq!(work.forward_dispatches, usize::from(mode == "any"));
                     assert_eq!(work.fallback_dispatches, usize::from(mode == "all"));
                 });
@@ -4275,6 +4295,131 @@ mod tests {
                         .map(|hit| hit.section_id.clone())
                         .collect::<Vec<_>>()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn widening_reads_a_corrupt_record_only_when_its_prefix_is_exposed() {
+        let mut crowded = document(strict_section("crowded", "corruptneedle corruptneedle"));
+        crowded.sections = (0..FETCH_FLOOR)
+            .map(|i| {
+                let mut value = section("crowded", "corruptneedle corruptneedle");
+                value.section_id = format!("crowded#{i:03}");
+                value
+            })
+            .collect();
+        let mut engine = Engine::new(vec![crowded]).unwrap();
+        add_record_without_title(&mut engine);
+        let mut options = search_options(&["body"], "any");
+        options.limit = Some(1.0);
+        reset_search_work();
+        let hits = engine
+            .search("corruptneedle", Some(options.clone()))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].section_id, "crowded#000");
+        assert!(engine.poisoned.lock().is_none());
+        SEARCH_WORK.with(|work| {
+            let work = work.borrow();
+            assert_eq!(work.materialization_windows, 1);
+            assert_eq!(work.stored_record_reads.len(), FETCH_FLOOR);
+        });
+
+        options.limit = Some(2.0);
+        reset_search_work();
+        assert_napi_unusable(engine.search("corruptneedle", Some(options)));
+        assert!(engine.poisoned.lock().is_some());
+        SEARCH_WORK.with(|work| {
+            let work = work.borrow();
+            assert_eq!(work.collections, 1);
+            assert_eq!(work.materialization_windows, 2);
+            assert_eq!(work.stored_record_reads.len(), FETCH_FLOOR + 1);
+            assert_eq!(
+                work.stored_record_reads
+                    .iter()
+                    .collect::<HashSet<_>>()
+                    .len(),
+                FETCH_FLOOR + 1
+            );
+            assert_eq!(work.forward_dispatches, 0);
+            assert_eq!(work.fallback_dispatches, 0);
+        });
+        assert_eq!(snippet_work(), SnippetWorkCounters::default());
+    }
+
+    #[test]
+    fn matching_type_rejections_do_no_annotation_work_or_change_survivor_scores() {
+        let accepted = document(strict_section("accepted", "needle retrieval"));
+        let mut rejected = document(strict_section("rejected", "needle retrieval"));
+        rejected.document_type = "Decision".into();
+        let mut engine = Engine::new(vec![accepted, rejected]).unwrap();
+        for forward in [true, false] {
+            let view = if forward {
+                None
+            } else {
+                engine.forward_fields.take()
+            };
+            for mode in ["any", "all"] {
+                // Two occurrences exercise fused scoring, including fuzzy expansion.
+                // The singleton can match only through fuzzy expansion, not exact/prefix.
+                for (query, ratio) in [
+                    ("needle retrieval", 0.0),
+                    ("needle rexrieval", 0.2),
+                    ("rexrieval", 0.2),
+                ] {
+                    let mut options = search_options(&["body"], mode);
+                    options.fuzzy = Some(Either::B(ratio));
+                    let baseline = engine.search(query, Some(options.clone())).unwrap();
+                    assert_eq!(
+                        baseline
+                            .iter()
+                            .map(|hit| hit.document_id.as_str())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from(["accepted", "rejected"]),
+                        "both types must match {query:?} in {mode} mode"
+                    );
+                    let survivor = baseline
+                        .iter()
+                        .find(|hit| hit.document_id == "accepted")
+                        .unwrap();
+                    let mut filter = where_filter();
+                    filter.types = Some(vec!["Note".into()]);
+                    options.where_filter = Some(filter);
+                    reset_search_work();
+                    let hits = engine.search(query, Some(options.clone())).unwrap();
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].score.to_bits(), survivor.score.to_bits());
+                    assert_eq!(format!("{:?}", hits[0]), format!("{survivor:?}"));
+                    let work = snippet_work();
+                    assert_eq!(work.body_scans, 1);
+                    assert_eq!(work.scanned_sections, ["accepted#root"]);
+                    assert_eq!(work.matched_field_probes, 1);
+                    assert_eq!(
+                        work.matched_field_probe_identities,
+                        [("accepted#root".into(), "body".into())]
+                    );
+                    SEARCH_WORK.with(|work| {
+                        let work = work.borrow();
+                        assert_eq!(work.collections, 1);
+                        assert_eq!(work.stored_record_reads.len(), 1);
+                        assert_eq!(work.forward_dispatches, usize::from(forward));
+                        assert_eq!(work.fallback_dispatches, usize::from(!forward));
+                    });
+
+                    options.where_filter.as_mut().unwrap().types = Some(vec!["missing".into()]);
+                    reset_search_work();
+                    assert!(engine.search(query, Some(options)).unwrap().is_empty());
+                    assert_eq!(snippet_work(), SnippetWorkCounters::default());
+                    SEARCH_WORK.with(|work| {
+                        let work = work.borrow();
+                        assert_eq!(work.collections, 1);
+                        assert!(work.stored_record_reads.is_empty());
+                    });
+                }
+            }
+            if !forward {
+                engine.forward_fields = view;
             }
         }
     }

@@ -812,13 +812,18 @@ describe("fixed I15 public search contracts", () => {
 
   it("retains stopwords for annotations after removing them from retrieval", () => {
     const index = createOkfSearch([{
-      path: "annotation-stopword.md", markdown: concept("type: note\ntitle: harbor", "the"),
+      path: "annotation-stopword.md",
+      // Only the original stopword can anchor the body, beyond the fallback window.
+      markdown: concept("type: note\ntitle: harbor", `${"lead ".repeat(70)}the stopword-marker`),
     }]);
-    const hit = index.search("the harbor", {
-      fields: ["body", "title"], match: "all", fuzzy: false,
-    })[0]!;
+    const options = { fields: ["body", "title"], match: "all", fuzzy: false } as const;
+    const hit = index.search("the harbor", options)[0]!;
     expect(hit.matchedFields).toEqual(["body", "title"]);
-    expect(hit.snippet).toBe("the");
+    expect(hit.snippet).toContain("the stopword-marker");
+    expect(hit.snippet.startsWith("…")).toBe(true);
+    const retrievalOnly = index.search("harbor", options)[0]!;
+    expect(retrievalOnly.matchedFields).toEqual(["title"]);
+    expect(retrievalOnly.snippet).not.toContain("stopword-marker");
   });
 
   it.each([

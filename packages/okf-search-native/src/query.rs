@@ -343,20 +343,21 @@ impl Weight for FusedCoverageWeight {
             .map(|weight| weight.scorer(reader, boost))
             .collect::<tantivy::Result<_>>()?;
         let term_count = scorers.len();
-        let count = reader.max_doc() as usize;
+        let window_capacity = (reader.max_doc() as usize).min(4096);
         let mut intersection_order: Vec<_> = (0..term_count).collect();
         intersection_order.sort_by_key(|index| scorers[*index].cost());
         let cost = scorers.iter().map(|scorer| scorer.cost()).sum();
-        let mut sums = vec![0.0f32; count];
-        let mut coverage = vec![0usize; count];
+        let mut sums = vec![0.0f32; window_capacity];
+        let mut coverage = vec![0usize; window_capacity];
         let mut per_term = if self.scoring {
-            vec![vec![0.0f32; count]; term_count]
+            vec![vec![0.0f32; window_capacity]; term_count]
         } else {
             Vec::new()
         };
         let mut active: Vec<_> = (0..term_count)
             .filter(|index| scorers[*index].doc() != TERMINATED)
             .collect();
+        let mut hits = Vec::new();
         // Match pinned BufferedUnion's windows and active-child order, including
         // swap_remove after exhaustion. Reordering changes f32 addition.
         while !active.is_empty() {
@@ -366,12 +367,15 @@ impl Weight for FusedCoverageWeight {
                 .min()
                 .expect("active scorer");
             let horizon = minimum.saturating_add(4096);
+            let window_len = (reader.max_doc().min(horizon) - minimum) as usize;
+            sums[..window_len].fill(0.0);
+            coverage[..window_len].fill(0);
             let mut position = 0;
             while position < active.len() {
                 let term = active[position];
                 let scorer = &mut scorers[term];
                 while scorer.doc() < horizon && scorer.doc() != TERMINATED {
-                    let doc = scorer.doc() as usize;
+                    let doc = (scorer.doc() - minimum) as usize;
                     coverage[doc] += 1;
                     if self.scoring {
                         let score = scorer.score();
@@ -386,24 +390,24 @@ impl Weight for FusedCoverageWeight {
                     position += 1;
                 }
             }
-        }
-        let hits = coverage
-            .into_iter()
-            .enumerate()
-            .filter_map(|(doc, matched)| {
+            for (offset, &matched) in coverage[..window_len].iter().enumerate() {
                 if matched == 0 || (self.match_all && matched != term_count) {
-                    return None;
+                    continue;
                 }
+                let doc = minimum + offset as DocId;
                 if !self.scoring {
-                    return Some((doc as DocId, 1.0));
+                    hits.push((doc, 1.0));
+                    continue;
                 }
                 let intersection = if matched == term_count {
-                    // Pinned Intersection groups first + second + sum(rest), in cost order.
-                    per_term[intersection_order[0]][doc]
-                        + per_term[intersection_order[1]][doc]
+                    // Every occurrence wrote this slot in this window, so stale
+                    // per-term slots need no clearing. Pinned Intersection groups
+                    // first + second + sum(rest), in cost order.
+                    per_term[intersection_order[0]][offset]
+                        + per_term[intersection_order[1]][offset]
                         + intersection_order[2..]
                             .iter()
-                            .map(|index| per_term[*index][doc])
+                            .map(|index| per_term[*index][offset])
                             .sum::<Score>()
                 } else {
                     0.0
@@ -411,11 +415,11 @@ impl Weight for FusedCoverageWeight {
                 let base = if self.match_all {
                     intersection
                 } else {
-                    sums[doc]
+                    sums[offset]
                 };
-                Some((doc as DocId, base + intersection))
-            })
-            .collect();
+                hits.push((doc, base + intersection));
+            }
+        }
         Ok(Box::new(FusedScorer {
             hits,
             cursor: 0,
@@ -424,7 +428,7 @@ impl Weight for FusedCoverageWeight {
     }
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
         let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.doc() > doc || scorer.seek(doc) != doc {
+        if doc == TERMINATED || scorer.doc() > doc || scorer.seek(doc) != doc {
             return Err(TantivyError::InvalidArgument(format!(
                 "document {doc} does not match"
             )));
@@ -492,6 +496,11 @@ mod tests {
 
     // Each batch becomes its own physical segment. No merges or external files.
     fn fixture(batches: &[&[(&str, &str, &str)]]) -> Fixture {
+        fixture_with_types(batches, &["Note"])
+    }
+
+    // Repeat each text row for every type, so filtering rejects actual text hits.
+    fn fixture_with_types(batches: &[&[(&str, &str, &str)]], types: &[&str]) -> Fixture {
         let (schema, fields) = schema();
         let index = Index::create_in_ram(schema);
         index.tokenizers().register(TOKENIZER, analyzer());
@@ -500,16 +509,18 @@ mod tests {
         let mut id = 0;
         for batch in batches {
             for (title, body, description) in *batch {
-                let mut doc = TantivyDocument::default();
-                // Rows are sections of one logical parent, not independent parents.
-                doc.add_text(fields.document_id, "parent");
-                doc.add_text(fields.section_id, id.to_string());
-                doc.add_text(fields.title, title);
-                doc.add_text(fields.body, body);
-                doc.add_text(fields.description, description);
-                doc.add_text(fields.type_exact, "Note");
-                writer.add_document(doc).unwrap();
-                id += 1;
+                for doc_type in types {
+                    let mut doc = TantivyDocument::default();
+                    // Rows are sections of one logical parent, not independent parents.
+                    doc.add_text(fields.document_id, "parent");
+                    doc.add_text(fields.section_id, id.to_string());
+                    doc.add_text(fields.title, title);
+                    doc.add_text(fields.body, body);
+                    doc.add_text(fields.description, description);
+                    doc.add_text(fields.type_exact, doc_type);
+                    writer.add_document(doc).unwrap();
+                    id += 1;
+                }
             }
             writer.commit().unwrap();
         }
@@ -688,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn query_local_dfas_share_across_fields_occurrences_and_clones_only() {
+    fn dfa_cache_reuses_keys_and_expanded_query_clones_share_automata() {
         let mut cache = DfaCache::new();
         let whole = query_dfa("bicycle", 1, false, &mut cache);
         assert!(Arc::ptr_eq(
@@ -706,18 +717,14 @@ mod tests {
         assert!(!accepts(&prefix, "bicylces"), "prefix must not be fuzzy");
         let sink = whole.0.transition(levenshtein_automata::SINK_STATE, b'x');
         assert!(!whole.can_match(&sink));
-        let (_, fields) = schema();
-        let value = plan("bicycle bicycle", 0.2, false);
-        for field in SearchField::ALL {
-            let query = field_term_query(&value, &fields, field, "bicycle", true, &mut cache);
-            let cloned = query.box_clone();
-            assert_eq!(format!("{query:?}"), format!("{cloned:?}"));
-        }
-        assert_eq!(
-            cache.len(),
-            2,
-            "one whole and one prefix DFA for all fields"
-        );
+        let query = ExpandedBm25Query {
+            field: schema().1.body,
+            automaton: whole.clone(),
+        };
+        let cloned = (&query as &dyn Query).box_clone();
+        let cloned = cloned.downcast_ref::<ExpandedBm25Query>().unwrap();
+        assert!(Arc::ptr_eq(&query.automaton, &cloned.automaton));
+        assert_eq!(cache.len(), 2, "one DFA per cache key");
         assert!(!Arc::ptr_eq(
             &whole,
             &query_dfa("bicycle", 1, false, &mut DfaCache::new())
@@ -1244,23 +1251,27 @@ mod tests {
 
     #[test]
     fn actual_i15_expansion_subqueries_match_unfused_native_oracle() {
-        let fixture = fixture(&[
+        let fixture = fixture_with_types(
             &[
-                ("bike road", "bike lane", "alpha beta"),
-                ("bikes road", "buke lane", "beta alpha"),
-                ("café vélo", "route café", "économique"),
-                ("ev", "ev", "ev"),
+                &[
+                    ("bike road", "bike lane", "alpha beta"),
+                    ("bikes road", "buke lane", "beta alpha"),
+                    ("café vélo", "route café", "économique"),
+                    ("ev", "ev", "ev"),
+                ],
+                &[
+                    ("ev", "plain", "plain"),
+                    ("plain", "ev", "plain"),
+                    ("alpha beta", "gamma delta", "gamma delta"),
+                    ("the and of", "and the of", "plain"),
+                    ("retrieval", "abcdefghij", "plain"),
+                    ("plain", "abxxefghij", "plain"),
+                ],
             ],
-            &[
-                ("ev", "plain", "plain"),
-                ("plain", "ev", "plain"),
-                ("alpha beta", "gamma delta", "gamma delta"),
-                ("the and of", "and the of", "plain"),
-                ("retrieval", "abcdefghij", "plain"),
-                ("plain", "abxxefghij", "plain"),
-            ],
-        ]);
+            &["Note", "Article"],
+        );
         let searcher = fixture.reader.searcher();
+        let accepted = unscored_ids(&searcher, term(fixture.fields.type_exact, "Note").as_ref());
         for (text, fuzzy) in [
             ("bike road", 0.2),
             ("bike bike", 0.2),
@@ -1277,6 +1288,15 @@ mod tests {
             ("absent road", 0.2),
         ] {
             for match_all in [false, true] {
+                let unfiltered = plan(text, fuzzy, match_all);
+                let unfiltered_actual = top(
+                    &searcher,
+                    build_query(&unfiltered, &fixture.fields).unwrap().as_ref(),
+                );
+                let unfiltered_native = top(
+                    &searcher,
+                    native_query(&unfiltered, &fixture.fields).as_ref(),
+                );
                 for filtered in [false, true] {
                     let mut value = plan(text, fuzzy, match_all);
                     if filtered {
@@ -1285,18 +1305,31 @@ mod tests {
                     }
                     let actual = build_query(&value, &fixture.fields).unwrap();
                     let expected = native_query(&value, &fixture.fields);
-                    assert_near(
-                        &top(&searcher, actual.as_ref()),
-                        &top(&searcher, expected.as_ref()),
-                    );
+                    let actual_hits = top(&searcher, actual.as_ref());
+                    let native_hits = top(&searcher, expected.as_ref());
+                    assert_eq!(actual_hits, native_hits);
                     assert_eq!(
                         searcher.search(actual.as_ref(), &Count).unwrap(),
                         searcher.search(expected.as_ref(), &Count).unwrap()
                     );
-                    assert_eq!(
-                        unscored_ids(&searcher, actual.as_ref()),
-                        ids(&top(&searcher, expected.as_ref()))
-                    );
+                    assert_eq!(unscored_ids(&searcher, actual.as_ref()), ids(&native_hits));
+                    if filtered {
+                        let survivors = |hits: &[(Score, DocAddress)]| {
+                            hits.iter()
+                                .copied()
+                                .filter(|(_, address)| accepted.contains(address))
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(actual_hits, survivors(&unfiltered_actual));
+                        assert_eq!(native_hits, survivors(&unfiltered_native));
+                        if !unfiltered_actual.is_empty() {
+                            assert!(!actual_hits.is_empty(), "accepted I15 hits: {text}");
+                            assert!(
+                                actual_hits.len() < unfiltered_actual.len(),
+                                "rejected I15 hits: {text}"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1347,14 +1380,18 @@ mod tests {
     }
 
     #[test]
-    fn singleton_ev_keeps_outer_boolean_with_and_without_neutral_filter_in_any_all() {
-        let fixture = fixture(&[&[
-            ("ev", "ev", "plain"),
-            ("ev", "plain", "plain"),
-            ("plain", "ev", "plain"),
-        ]]);
+    fn singleton_ev_keeps_outer_boolean_with_and_without_selective_filter_in_any_all() {
+        let fixture = fixture_with_types(
+            &[&[
+                ("ev", "ev", "plain"),
+                ("ev", "plain", "plain"),
+                ("plain", "ev", "plain"),
+            ]],
+            &["Note", "Article"],
+        );
         let searcher = fixture.reader.searcher();
         let fields = &fixture.fields;
+        let accepted = unscored_ids(&searcher, term(fields.type_exact, "Note").as_ref());
         for match_all in [false, true] {
             let mut value = plan("ev", 0.2, match_all);
             value.options.fields = vec![SearchField::Title, SearchField::Body];
@@ -1368,9 +1405,22 @@ mod tests {
                 "fixture exposes pinned bare-root DisMax pruning discrepancy"
             );
             value.options.where_filter.types = Some(["Note".to_owned()].into_iter().collect());
+            let filtered = top(&searcher, build_query(&value, fields).unwrap().as_ref());
+            let survivors: Vec<_> = expected
+                .iter()
+                .copied()
+                .filter(|(_, address)| accepted.contains(address))
+                .collect();
+            assert!(!survivors.is_empty());
+            assert!(survivors.len() < expected.len());
+            assert_eq!(filtered, survivors);
             assert_eq!(
-                top(&searcher, build_query(&value, fields).unwrap().as_ref()),
-                expected
+                filtered,
+                top(&searcher, native_query(&value, fields).as_ref())
+            );
+            assert_eq!(
+                unscored_ids(&searcher, build_query(&value, fields).unwrap().as_ref()),
+                ids(&survivors)
             );
         }
         let mut empty = plan("", 0.2, false);
@@ -1591,6 +1641,104 @@ mod tests {
                 assert_eq!(actual.score(), 0.0);
                 assert!(fused_weight.explain(reader, 0).is_ok());
                 assert!(fused_weight.explain(reader, 9002).is_err());
+                assert!(fused_weight.explain(reader, TERMINATED).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn fused_sparse_shifted_windows_reuse_slots_with_repeated_missing_and_terminated_occurrences() {
+        let rows = vec![("plain", "plain", "plain"); 21_003];
+        let fixture = fixture(&[&rows]);
+        let searcher = fixture.reader.searcher();
+        let a = FixedQuery::new(
+            vec![
+                (7, 100_000_000.0),
+                (4102, 4.0),
+                (4103, 0.125),
+                (8199, 100_000_000.0),
+                (20_002, 8.0),
+            ],
+            30,
+        );
+        let b = FixedQuery::new(
+            vec![
+                (7, 4.0),
+                (4102, 8.0),
+                (4103, 16.0),
+                (4104, 32.0),
+                (8198, 0.5),
+                (8199, 4.0),
+                (20_001, 2.0),
+                (20_002, 16.0),
+            ],
+            10,
+        );
+        let early = FixedQuery::new(vec![(7, 4.0), (4102, 4.0)], 5);
+        let empty = FixedQuery::new(Vec::new(), 0);
+        let repeated: Vec<Box<dyn Query>> = vec![
+            Box::new(a.clone()),
+            Box::new(early),
+            Box::new(b),
+            Box::new(a),
+        ];
+        let mut missing: Vec<_> = repeated.iter().map(|query| query.box_clone()).collect();
+        missing.push(Box::new(empty.clone()));
+        let terminated: Vec<Box<dyn Query>> = vec![Box::new(empty.clone()), Box::new(empty)];
+        for terms in [repeated, missing, terminated] {
+            for match_all in [false, true] {
+                let native = native_coverage(&terms, match_all);
+                let fused = FusedCoverageQuery::new(
+                    terms.iter().map(|query| query.box_clone()).collect(),
+                    match_all,
+                );
+                assert_eq!(top(&searcher, &fused), top(&searcher, native.as_ref()));
+                for enabled in [false, true] {
+                    let scoring = if enabled {
+                        EnableScoring::enabled_from_searcher(&searcher)
+                    } else {
+                        EnableScoring::disabled_from_searcher(&searcher)
+                    };
+                    let actual_weight = fused.weight(scoring).unwrap();
+                    let expected_weight = native.weight(scoring).unwrap();
+                    let reader = &searcher.segment_readers()[0];
+                    let mut actual = actual_weight.scorer(reader, 1.0).unwrap();
+                    let mut expected = expected_weight.scorer(reader, 1.0).unwrap();
+                    // Start at 7, not zero. Later windows skip a large empty gap.
+                    // Draining proves ascending DocIds and exact advance behavior.
+                    loop {
+                        assert_eq!(actual.doc(), expected.doc());
+                        if actual.doc() == TERMINATED {
+                            break;
+                        }
+                        if enabled {
+                            assert_eq!(actual.score(), expected.score());
+                        }
+                        let previous = actual.doc();
+                        assert_eq!(actual.advance(), expected.advance());
+                        assert!(actual.doc() > previous);
+                    }
+                    let mut actual = actual_weight.scorer(reader, 1.0).unwrap();
+                    let mut expected = expected_weight.scorer(reader, 1.0).unwrap();
+                    for target in [
+                        0, 7, 7, 8, 4102, 4103, 4104, 8198, 8199, 12_295, 20_001, 20_002, 21_002,
+                        TERMINATED,
+                    ] {
+                        // Some native DocSets require target >= their current doc.
+                        let expected_doc = if expected.doc() >= target {
+                            expected.doc()
+                        } else {
+                            expected.seek(target)
+                        };
+                        assert_eq!(actual.seek(target), expected_doc);
+                        if enabled && actual.doc() != TERMINATED {
+                            assert_eq!(actual.score(), expected.score());
+                        }
+                    }
+                    assert_eq!(actual.advance(), TERMINATED);
+                    assert_eq!(actual.seek(7), TERMINATED);
+                    assert!(actual_weight.explain(reader, TERMINATED).is_err());
+                }
             }
         }
     }
@@ -1667,10 +1815,14 @@ mod tests {
                 value.options.boosts.insert(SearchField::Description, 4.0);
                 let actual = BoostQuery::new(build_query(&value, &fixture.fields).unwrap(), 2.375);
                 let expected = BoostQuery::new(native_query(&value, &fixture.fields), 2.375);
-                assert_near(&top(&searcher, &actual), &top(&searcher, &expected));
+                assert_eq!(top(&searcher, &actual), top(&searcher, &expected));
                 assert_eq!(
                     searcher.search(&actual, &Count).unwrap(),
                     searcher.search(&expected, &Count).unwrap()
+                );
+                assert_eq!(
+                    unscored_ids(&searcher, &actual),
+                    ids(&top(&searcher, &expected))
                 );
             }
         }

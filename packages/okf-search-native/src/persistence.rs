@@ -640,7 +640,12 @@ fn restore(
         ));
     }
     let writer = index.writer(WRITER_HEAP_BYTES)?;
-    let forward_fields = super::build_forward_fields(&searcher, &fields).ok();
+    // Only load keeps the restored engine; save validates and discards it.
+    let forward_fields = if reconstruct_section_ids {
+        super::build_forward_fields(&searcher, &fields).ok()
+    } else {
+        None
+    };
     drop(searcher);
     Ok(Engine {
         _index: index,
@@ -775,12 +780,12 @@ mod tests {
         let first_path = temp.path().join("first.okf").to_str().unwrap().to_owned();
         let second_path = temp.path().join("second.okf").to_str().unwrap().to_owned();
         let mut source = engine("original");
+        let builds = crate::FORWARD_BUILD_COUNT.with(|count| count.get());
         save(&source, &first_path);
         let original_view = source.forward_fields.take().unwrap();
-        // Validation-only restore may also lose its optional view. Neither the
-        // detached publication nor the source handle should fail or change bytes.
-        crate::FORWARD_BUILD_FAILURE.with(|fail| fail.set(true));
+        // Save validates without building a view, regardless of the source view.
         save(&source, &second_path);
+        assert_eq!(crate::FORWARD_BUILD_COUNT.with(|count| count.get()), builds);
         assert_eq!(
             std::fs::read(&first_path).unwrap(),
             std::fs::read(&second_path).unwrap()
@@ -790,6 +795,11 @@ mod tests {
 
         crate::FORWARD_BUILD_FAILURE.with(|fail| fail.set(true));
         let mut restored = load(&first_path).unwrap().unwrap();
+        assert_eq!(
+            crate::FORWARD_BUILD_COUNT.with(|count| count.get()),
+            builds + 1
+        );
+        assert!(!crate::FORWARD_BUILD_FAILURE.with(|fail| fail.get()));
         assert!(restored.forward_fields.is_none());
         crate::SEARCH_WORK.with(|work| *work.borrow_mut() = Default::default());
         let hits = restored.search("persistence", None).unwrap();
