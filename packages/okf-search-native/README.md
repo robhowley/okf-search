@@ -11,11 +11,6 @@ numbers, and snippet.
 npm install okf-search-native
 ```
 
-Requires Node.js `>=22.19.0`. Includes TypeScript declarations and native
-binaries for macOS x64/arm64 and Linux x64 (glibc >= 2.17); Windows x64 is
-experimental. Browsers and Alpine/musl are not supported.
-See the [full platform list](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#requirements-and-tested-platforms).
-
 ## Search a collection
 
 Given a directory of OKF Markdown files at `./knowledge`:
@@ -285,6 +280,13 @@ first ten hits.
 - [API reference](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md): options, return values, errors, and index statistics.
 - [Prepared API](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#advanced-prepared-api): for applications that already produce prepared documents.
 - [Backend differences](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#backend-differences): Tantivy ranking differs from `okf-minisearch`; `autoSuggest` is unsupported.
+
+## Requirements
+
+Requires Node.js `>=22.19.0`. Includes TypeScript declarations and native
+binaries for macOS x64/arm64 and Linux x64 (glibc >= 2.17); Windows x64 is
+experimental. Browsers and Alpine/musl are not supported.
+See the [full platform list](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#requirements-and-tested-platforms).
 
 ## License
 
