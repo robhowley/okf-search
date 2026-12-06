@@ -642,7 +642,7 @@ fn restore(
     let writer = index.writer(WRITER_HEAP_BYTES)?;
     // Only load keeps the restored engine; save validates and discards it.
     let forward_fields = if reconstruct_section_ids {
-        super::build_forward_fields(&searcher, &fields).ok()
+        super::build_forward_fields(&reader, &fields, None).ok()
     } else {
         None
     };

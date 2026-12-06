@@ -26,7 +26,9 @@ use napi::bindgen_prelude::{
 use napi::{Error, Result as NapiResult, Status};
 use napi_derive::napi;
 use parking_lot::Mutex;
-use tantivy::collector::{Count, TopDocs};
+#[cfg(test)]
+use tantivy::collector::TopDocs;
+use tantivy::collector::{Collector, Count, SegmentCollector};
 use tantivy::directory::RamDirectory;
 use tantivy::query::{
     BooleanQuery, BoostQuery, DisjunctionMaxQuery, FastFieldRangeQuery, FuzzyTermQuery, Occur,
@@ -38,7 +40,8 @@ use tantivy::schema::{
 };
 use tantivy::tokenizer::{LowerCaser, MAX_TOKEN_LEN, SimpleTokenizer, TextAnalyzer, TokenStream};
 use tantivy::{
-    DocAddress, DocSet, Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Score, Term,
+    DocAddress, DocId, DocSet, Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Score,
+    SegmentOrdinal, SegmentReader, Term,
 };
 use thiserror::Error as ThisError;
 
@@ -1093,6 +1096,81 @@ struct Candidate {
     record: Record,
 }
 
+// Retain every live match without reserving storage for the corpus.
+struct MatchScores;
+
+struct SegmentMatchScores {
+    ordinal: SegmentOrdinal,
+    matches: Vec<(Score, DocAddress)>,
+}
+
+impl Collector for MatchScores {
+    type Fruit = Vec<(Score, DocAddress)>;
+    type Child = SegmentMatchScores;
+
+    fn for_segment(
+        &self,
+        ordinal: SegmentOrdinal,
+        _reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(SegmentMatchScores {
+            ordinal,
+            matches: Vec::new(),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        true
+    }
+
+    fn collect_segment(
+        &self,
+        weight: &dyn tantivy::query::Weight,
+        ordinal: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<<Self::Child as SegmentCollector>::Fruit> {
+        let mut child = self.for_segment(ordinal, reader)?;
+        // Keep TopDocs(live)'s pinned score path. Its threshold never rises when
+        // retaining all live matches; for_each can use different score arithmetic.
+        let alive = reader.alive_bitset();
+        weight.for_each_pruning(Score::MIN, reader, &mut |doc, score| {
+            if alive.is_none_or(|bits| bits.is_alive(doc)) {
+                child.collect(doc, score);
+            }
+            Score::MIN
+        })?;
+        Ok(child.harvest())
+    }
+
+    fn merge_fruits(
+        &self,
+        segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
+    ) -> tantivy::Result<Self::Fruit> {
+        let mut matches: Vec<_> = segment_fruits.into_iter().flatten().collect();
+        // Match Tantivy 0.26.1: descending partial score order, then address.
+        matches.sort_unstable_by(|(left_score, left_address), (right_score, right_address)| {
+            right_score
+                .partial_cmp(left_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left_address.cmp(right_address))
+        });
+        Ok(matches)
+    }
+}
+
+impl SegmentCollector for SegmentMatchScores {
+    type Fruit = Vec<(Score, DocAddress)>;
+
+    fn collect(&mut self, doc: DocId, score: Score) {
+        self.matches
+            .push((score, DocAddress::new(self.ordinal, doc)));
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        self.matches
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SnippetWorkCounters {
@@ -1129,8 +1207,9 @@ thread_local! {
 }
 
 fn build_forward_fields(
-    searcher: &tantivy::Searcher,
+    reader: &IndexReader,
     fields: &Fields,
+    previous: Option<&forward_fields::ForwardFields>,
 ) -> tantivy::Result<forward_fields::ForwardFields> {
     #[cfg(test)]
     {
@@ -1141,7 +1220,7 @@ fn build_forward_fields(
             ));
         }
     }
-    forward_fields::ForwardFields::build(searcher, fields)
+    forward_fields::ForwardFields::build(reader, fields, previous)
 }
 
 struct Engine {
@@ -1180,7 +1259,7 @@ impl Engine {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
         reader.reload()?;
-        let forward_fields = build_forward_fields(&reader.searcher(), &fields).ok();
+        let forward_fields = build_forward_fields(&reader, &fields, None).ok();
         Ok(Self {
             _index: index,
             ram_directory,
@@ -1256,7 +1335,8 @@ impl Engine {
         if let Err(error) = self.reader.reload() {
             return self.poison(format!("{operation} reload failed: {error}"));
         }
-        self.forward_fields = build_forward_fields(&self.reader.searcher(), &self.fields).ok();
+        self.forward_fields =
+            build_forward_fields(&self.reader, &self.fields, self.forward_fields.as_ref()).ok();
         Ok(())
     }
 
@@ -1479,7 +1559,7 @@ impl Engine {
         #[cfg(test)]
         SEARCH_WORK.with(|work| work.borrow_mut().collections += 1);
         let top = searcher
-            .search(query.as_ref(), &TopDocs::with_limit(live).order_by_score())
+            .search(query.as_ref(), &MatchScores)
             .map_err(|e| native_error(e.into()))?;
         // Tantivy 0.26.1 sorts by descending score, then DocAddress.
         // Widen the same immutable result, loading only its newly exposed suffix.
@@ -4218,6 +4298,127 @@ mod tests {
     }
 
     #[test]
+    fn match_score_storage_grows_only_with_actual_matches() {
+        let mut documents = (0..512)
+            .map(|i| document(section(&format!("unmatched{i}"), "plain")))
+            .collect::<Vec<_>>();
+        documents.push(document(section("matched", "needle")));
+        let engine = Engine::new(documents).unwrap();
+        let searcher = engine.reader.searcher();
+        assert_eq!(searcher.num_docs(), 513);
+
+        for (text, expected) in [("needle", 1), ("absent", 0)] {
+            let plan = snippet_plan(text, 0.0, &["body"], "any");
+            let query = build_query(&plan, &engine.fields).unwrap();
+            let weight = query
+                .weight(tantivy::query::EnableScoring::enabled_from_searcher(
+                    &searcher,
+                ))
+                .unwrap();
+            let mut fruits = Vec::new();
+            for (ordinal, reader) in searcher.segment_readers().iter().enumerate() {
+                let child = MatchScores.for_segment(ordinal as u32, reader).unwrap();
+                assert_eq!(child.matches.capacity(), 0, "no corpus-sized reservation");
+                let matches = MatchScores
+                    .collect_segment(weight.as_ref(), ordinal as u32, reader)
+                    .unwrap();
+                assert!(matches.capacity() <= 4 * matches.len());
+                fruits.push(matches);
+            }
+            let matches = MatchScores.merge_fruits(fruits).unwrap();
+            assert_eq!(matches.len(), expected);
+            assert!(matches.capacity() <= 4 * expected);
+            assert_eq!(
+                matches,
+                searcher.search(query.as_ref(), &MatchScores).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn match_scores_preserve_topdocs_score_bits_ties_filters_and_deletions() {
+        let (schema, fields) = schema();
+        let index = Index::create_in_ram(schema);
+        index.tokenizers().register(TOKENIZER, analyzer());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        let mut id = 0;
+        for _ in 0..2 {
+            // Keep the singleton DisMax score-path discrepancy fixture, plus ties
+            // across physical segments and genuine text matches rejected by type.
+            for (title, body) in [("ev", "ev"), ("ev", "plain"), ("plain", "ev")] {
+                for document_type in ["Note", "Article"] {
+                    let mut doc = TantivyDocument::default();
+                    doc.add_text(fields.section_id, id.to_string());
+                    doc.add_text(fields.title, title);
+                    doc.add_text(fields.body, body);
+                    doc.add_text(fields.type_exact, document_type);
+                    writer.add_document(doc).unwrap();
+                    id += 1;
+                }
+            }
+            writer.commit().unwrap();
+        }
+        writer.delete_term(Term::from_field_text(fields.section_id, "0"));
+        writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 2);
+        assert_eq!(searcher.num_docs(), 11);
+        assert!(
+            searcher
+                .segment_readers()
+                .iter()
+                .any(|r| r.num_deleted_docs() > 0)
+        );
+
+        for mode in ["any", "all"] {
+            for text in ["ev", "ev plain", "ev plaim"] {
+                for document_type in [None, Some("Note"), Some("missing")] {
+                    let mut plan = snippet_plan(text, 0.2, &["title", "body"], mode);
+                    if let Some(document_type) = document_type {
+                        plan.options.where_filter.types = Some([document_type.to_owned()].into());
+                    }
+                    let query = build_query(&plan, &fields).unwrap();
+                    let expected = searcher
+                        .search(
+                            query.as_ref(),
+                            &TopDocs::with_limit(searcher.num_docs() as usize).order_by_score(),
+                        )
+                        .unwrap();
+                    let actual = searcher.search(query.as_ref(), &MatchScores).unwrap();
+                    let bits = |hits: &[(Score, DocAddress)]| {
+                        hits.iter()
+                            .map(|(score, address)| (score.to_bits(), *address))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(
+                        bits(&actual),
+                        bits(&expected),
+                        "{mode} {text} {document_type:?}"
+                    );
+                    assert!(actual.iter().all(|(_, address)| {
+                        !searcher
+                            .segment_reader(address.segment_ord)
+                            .is_deleted(address.doc_id)
+                    }));
+                    if document_type == Some("missing") {
+                        assert!(actual.is_empty());
+                        assert_eq!(actual.capacity(), 0);
+                    } else {
+                        assert!(!actual.is_empty());
+                        assert!(actual.windows(2).any(|pair| pair[0].0 == pair[1].0));
+                        assert!(actual.windows(2).all(|pair| {
+                            pair[0].0 > pair[1].0
+                                || (pair[0].0 == pair[1].0 && pair[0].1 < pair[1].1)
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn one_collection_survives_crowding_equal_scores_and_all_limit_prefixes() {
         let mut crowded = document(strict_section("crowded", "needle"));
         crowded.sections = (0..140)
@@ -4491,7 +4692,7 @@ mod tests {
         for route in 0..3 {
             engine.forward_fields = match route {
                 0 => None,
-                1 => build_forward_fields(&searcher, &engine.fields).ok(),
+                1 => build_forward_fields(&engine.reader, &engine.fields, None).ok(),
                 _ => {
                     let other = Engine::new(vec![]).unwrap();
                     other.forward_fields

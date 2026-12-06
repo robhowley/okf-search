@@ -6,7 +6,8 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 use tantivy::query::{
     AutomatonWeight, Bm25StatisticsProvider, BooleanQuery, BoostQuery, ConstScoreQuery,
-    DisjunctionMaxQuery, EnableScoring, Explanation, Occur, Query, Scorer, TermQuery, Weight,
+    DisjunctionMaxQuery, EmptyScorer, EnableScoring, Explanation, Occur, Query, Scorer, TermQuery,
+    Weight, intersect_scorers,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError, Term};
@@ -337,94 +338,38 @@ struct FusedCoverageWeight {
 
 impl Weight for FusedCoverageWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let mut scorers: Vec<_> = self
+        let scorers: Vec<_> = self
             .terms
             .iter()
             .map(|weight| weight.scorer(reader, boost))
             .collect::<tantivy::Result<_>>()?;
-        let term_count = scorers.len();
-        let window_capacity = (reader.max_doc() as usize).min(4096);
-        let mut intersection_order: Vec<_> = (0..term_count).collect();
-        intersection_order.sort_by_key(|index| scorers[*index].cost());
-        let cost = scorers.iter().map(|scorer| scorer.cost()).sum();
-        let mut sums = vec![0.0f32; window_capacity];
-        let mut coverage = vec![0usize; window_capacity];
-        let mut per_term = if self.scoring {
-            vec![vec![0.0f32; window_capacity]; term_count]
-        } else {
-            Vec::new()
-        };
-        let mut active: Vec<_> = (0..term_count)
-            .filter(|index| scorers[*index].doc() != TERMINATED)
-            .collect();
-        let mut hits = Vec::new();
-        // Match pinned BufferedUnion's windows and active-child order, including
-        // swap_remove after exhaustion. Reordering changes f32 addition.
-        while !active.is_empty() {
-            let minimum = active
-                .iter()
-                .map(|index| scorers[*index].doc())
-                .min()
-                .expect("active scorer");
-            let horizon = minimum.saturating_add(4096);
-            let window_len = (reader.max_doc().min(horizon) - minimum) as usize;
-            sums[..window_len].fill(0.0);
-            coverage[..window_len].fill(0);
-            let mut position = 0;
-            while position < active.len() {
-                let term = active[position];
-                let scorer = &mut scorers[term];
-                while scorer.doc() < horizon && scorer.doc() != TERMINATED {
-                    let doc = (scorer.doc() - minimum) as usize;
-                    coverage[doc] += 1;
-                    if self.scoring {
-                        let score = scorer.score();
-                        sums[doc] += score;
-                        per_term[term][doc] = score;
-                    }
-                    scorer.advance();
-                }
-                if scorer.doc() == TERMINATED {
-                    active.swap_remove(position);
-                } else {
-                    position += 1;
-                }
-            }
-            for (offset, &matched) in coverage[..window_len].iter().enumerate() {
-                if matched == 0 || (self.match_all && matched != term_count) {
-                    continue;
-                }
-                let doc = minimum + offset as DocId;
-                if !self.scoring {
-                    hits.push((doc, 1.0));
-                    continue;
-                }
-                let intersection = if matched == term_count {
-                    // Every occurrence wrote this slot in this window, so stale
-                    // per-term slots need no clearing. Pinned Intersection groups
-                    // first + second + sum(rest), in cost order.
-                    per_term[intersection_order[0]][offset]
-                        + per_term[intersection_order[1]][offset]
-                        + intersection_order[2..]
-                            .iter()
-                            .map(|index| per_term[*index][offset])
-                            .sum::<Score>()
-                } else {
-                    0.0
-                };
-                let base = if self.match_all {
-                    intersection
-                } else {
-                    sums[offset]
-                };
-                hits.push((doc, base + intersection));
-            }
+        if self.match_all {
+            let inner = if scorers.iter().any(|scorer| scorer.doc() == TERMINATED) {
+                Box::new(EmptyScorer) as Box<dyn Scorer>
+            } else {
+                let children = scorers
+                    .into_iter()
+                    .map(|inner| {
+                        Box::new(CoverageChild {
+                            doc: inner.doc(),
+                            inner,
+                            scoring: self.scoring,
+                        }) as Box<dyn Scorer>
+                    })
+                    .collect();
+                intersect_scorers(children, reader.max_doc())
+            };
+            return Ok(Box::new(CoverageIntersection {
+                inner,
+                scoring: self.scoring,
+                score: None,
+            }));
         }
-        Ok(Box::new(FusedScorer {
-            hits,
-            cursor: 0,
-            cost,
-        }))
+        Ok(Box::new(CoverageUnion::new(
+            scorers,
+            reader.max_doc(),
+            self.scoring,
+        )))
     }
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
         let mut scorer = self.scorer(reader, 1.0)?;
@@ -440,41 +385,260 @@ impl Weight for FusedCoverageWeight {
     }
 }
 
-struct FusedScorer {
-    hits: Vec<(DocId, Score)>,
-    cursor: usize,
-    cost: u64,
+/// An occurrence may contain nested buffered unions. Seeking them past windows
+/// can change exhaustion order and f32 sums. Preserve their advance history when
+/// scoring, but let unscored children skip. Termination never drains unused tails.
+struct CoverageChild {
+    inner: Box<dyn Scorer>,
+    doc: DocId,
+    scoring: bool,
 }
 
-impl DocSet for FusedScorer {
+impl DocSet for CoverageChild {
     fn advance(&mut self) -> DocId {
-        if self.cursor < self.hits.len() {
-            self.cursor += 1;
+        if self.doc != TERMINATED {
+            self.doc = self.inner.advance();
+        }
+        self.doc
+    }
+    fn seek(&mut self, target: DocId) -> DocId {
+        if target == TERMINATED {
+            self.doc = TERMINATED;
+        } else if self.doc < target {
+            if self.scoring {
+                while self.doc < target {
+                    self.advance();
+                }
+            } else {
+                self.doc = self.inner.seek(target);
+            }
+        }
+        self.doc
+    }
+    fn doc(&self) -> DocId {
+        self.doc
+    }
+    fn size_hint(&self) -> u32 {
+        self.inner.size_hint()
+    }
+    fn cost(&self) -> u64 {
+        self.inner.cost()
+    }
+}
+
+impl Scorer for CoverageChild {
+    fn score(&mut self) -> Score {
+        self.inner.score()
+    }
+}
+
+struct CoverageIntersection {
+    inner: Box<dyn Scorer>,
+    scoring: bool,
+    score: Option<Score>,
+}
+
+impl DocSet for CoverageIntersection {
+    fn advance(&mut self) -> DocId {
+        if self.doc() != TERMINATED {
+            self.score = None;
+            self.inner.advance();
         }
         self.doc()
     }
     fn seek(&mut self, target: DocId) -> DocId {
         if self.doc() < target {
-            self.cursor += self.hits[self.cursor..].partition_point(|(doc, _)| *doc < target);
+            self.score = None;
+            self.inner.seek(target);
         }
         self.doc()
     }
     fn doc(&self) -> DocId {
-        self.hits
-            .get(self.cursor)
-            .map_or(TERMINATED, |(doc, _)| *doc)
+        self.inner.doc()
     }
     fn size_hint(&self) -> u32 {
-        self.hits.len().min(u32::MAX as usize) as u32
+        self.inner.size_hint()
+    }
+    fn cost(&self) -> u64 {
+        self.inner.cost()
+    }
+}
+
+impl Scorer for CoverageIntersection {
+    fn score(&mut self) -> Score {
+        if self.doc() == TERMINATED {
+            return 0.0;
+        }
+        if !self.scoring {
+            return 1.0;
+        }
+        *self.score.get_or_insert_with(|| {
+            // Native Intersection owns cost ordering and first + second + sum(rest).
+            let intersection = self.inner.score();
+            intersection + intersection
+        })
+    }
+}
+
+const COVERAGE_WINDOW: DocId = 4096;
+
+struct CoverageUnion {
+    scorers: Vec<Box<dyn Scorer>>,
+    active: Vec<usize>,
+    intersection_order: Vec<usize>,
+    sums: Vec<Score>,
+    coverage: Vec<usize>,
+    per_term: Vec<Vec<Score>>,
+    max_doc: DocId,
+    window_start: DocId,
+    window_len: usize,
+    cursor: usize,
+    cost: u64,
+}
+
+impl CoverageUnion {
+    fn new(scorers: Vec<Box<dyn Scorer>>, max_doc: DocId, scoring: bool) -> Self {
+        let term_count = scorers.len();
+        let window_capacity = max_doc.min(COVERAGE_WINDOW) as usize;
+        let mut intersection_order: Vec<_> = (0..term_count).collect();
+        intersection_order.sort_by_key(|index| scorers[*index].cost());
+        let cost = scorers.iter().map(|scorer| scorer.cost()).sum();
+        let active = (0..term_count)
+            .filter(|index| scorers[*index].doc() != TERMINATED)
+            .collect();
+        let mut union = Self {
+            scorers,
+            active,
+            intersection_order,
+            sums: vec![0.0; window_capacity],
+            coverage: vec![0; window_capacity],
+            per_term: if scoring {
+                vec![vec![0.0; window_capacity]; term_count]
+            } else {
+                Vec::new()
+            },
+            max_doc,
+            window_start: 0,
+            window_len: 0,
+            cursor: 0,
+            cost,
+        };
+        union.refill();
+        union
+    }
+
+    fn refill(&mut self) {
+        self.cursor = 0;
+        self.window_len = 0;
+        let Some(minimum) = self
+            .active
+            .iter()
+            .map(|index| self.scorers[*index].doc())
+            .min()
+        else {
+            return;
+        };
+        self.window_start = minimum;
+        let horizon = minimum.saturating_add(COVERAGE_WINDOW);
+        self.window_len = (self.max_doc.min(horizon) - minimum) as usize;
+        self.sums[..self.window_len].fill(0.0);
+        self.coverage[..self.window_len].fill(0);
+        // Match pinned BufferedUnion's windows and active-child order, including
+        // swap_remove after exhaustion. Reordering changes f32 addition.
+        let mut position = 0;
+        while position < self.active.len() {
+            let term = self.active[position];
+            let scorer = &mut self.scorers[term];
+            while scorer.doc() < horizon && scorer.doc() != TERMINATED {
+                let offset = (scorer.doc() - minimum) as usize;
+                self.coverage[offset] += 1;
+                if !self.per_term.is_empty() {
+                    let score = scorer.score();
+                    self.sums[offset] += score;
+                    self.per_term[term][offset] = score;
+                }
+                scorer.advance();
+            }
+            if scorer.doc() == TERMINATED {
+                self.active.swap_remove(position);
+            } else {
+                position += 1;
+            }
+        }
+    }
+}
+
+impl DocSet for CoverageUnion {
+    fn advance(&mut self) -> DocId {
+        if self.doc() == TERMINATED {
+            return TERMINATED;
+        }
+        self.cursor += 1;
+        while self.cursor < self.window_len && self.coverage[self.cursor] == 0 {
+            self.cursor += 1;
+        }
+        if self.cursor == self.window_len {
+            self.refill();
+        }
+        self.doc()
+    }
+    fn seek(&mut self, target: DocId) -> DocId {
+        if target == TERMINATED {
+            self.active.clear();
+            self.window_len = 0;
+            self.cursor = 0;
+        }
+        while self.doc() < target {
+            let offset = (target - self.window_start) as usize;
+            if offset < self.window_len {
+                self.cursor = offset;
+                if self.coverage[offset] == 0 {
+                    self.advance();
+                }
+                break;
+            }
+            // Do not skip intervening windows, even under a selective filter:
+            // both outer exhaustion order and nested child sums depend on them.
+            self.refill();
+        }
+        self.doc()
+    }
+    fn doc(&self) -> DocId {
+        if self.cursor < self.window_len {
+            self.window_start + self.cursor as DocId
+        } else {
+            TERMINATED
+        }
+    }
+    fn size_hint(&self) -> u32 {
+        self.max_doc
     }
     fn cost(&self) -> u64 {
         self.cost
     }
 }
 
-impl Scorer for FusedScorer {
+impl Scorer for CoverageUnion {
     fn score(&mut self) -> Score {
-        self.hits.get(self.cursor).map_or(0.0, |(_, score)| *score)
+        if self.doc() == TERMINATED {
+            return 0.0;
+        }
+        if self.per_term.is_empty() {
+            return 1.0;
+        }
+        let intersection = if self.coverage[self.cursor] == self.scorers.len() {
+            // Every occurrence wrote this slot in this window, so stale per-term
+            // slots need no clearing. Keep native Intersection's cost-order sum.
+            self.per_term[self.intersection_order[0]][self.cursor]
+                + self.per_term[self.intersection_order[1]][self.cursor]
+                + self.intersection_order[2..]
+                    .iter()
+                    .map(|index| self.per_term[*index][self.cursor])
+                    .sum::<Score>()
+        } else {
+            0.0
+        };
+        self.sums[self.cursor] + intersection
     }
 }
 
@@ -1437,6 +1601,7 @@ mod tests {
         scorers: AtomicUsize,
         scores: AtomicUsize,
         advances: AtomicUsize,
+        seeks: AtomicUsize,
     }
 
     #[derive(Clone, Debug)]
@@ -1469,7 +1634,7 @@ mod tests {
         ) -> tantivy::Result<Box<dyn Scorer>> {
             self.0.calls.scorers.fetch_add(1, Ordering::Relaxed);
             Ok(Box::new(CountingScorer {
-                inner: FusedScorer {
+                inner: FixedScorer {
                     hits: self
                         .0
                         .hits
@@ -1491,8 +1656,44 @@ mod tests {
             ))
         }
     }
+    struct FixedScorer {
+        hits: Vec<(DocId, Score)>,
+        cursor: usize,
+        cost: u64,
+    }
+    impl DocSet for FixedScorer {
+        fn advance(&mut self) -> DocId {
+            if self.cursor < self.hits.len() {
+                self.cursor += 1;
+            }
+            self.doc()
+        }
+        fn seek(&mut self, target: DocId) -> DocId {
+            if self.doc() < target {
+                self.cursor += self.hits[self.cursor..].partition_point(|(doc, _)| *doc < target);
+            }
+            self.doc()
+        }
+        fn doc(&self) -> DocId {
+            self.hits
+                .get(self.cursor)
+                .map_or(TERMINATED, |(doc, _)| *doc)
+        }
+        fn size_hint(&self) -> u32 {
+            self.hits.len().min(u32::MAX as usize) as u32
+        }
+        fn cost(&self) -> u64 {
+            self.cost
+        }
+    }
+    impl Scorer for FixedScorer {
+        fn score(&mut self) -> Score {
+            self.hits.get(self.cursor).map_or(0.0, |(_, score)| *score)
+        }
+    }
+
     struct CountingScorer {
-        inner: FusedScorer,
+        inner: FixedScorer,
         calls: Arc<Calls>,
     }
     impl DocSet for CountingScorer {
@@ -1501,6 +1702,7 @@ mod tests {
             self.inner.advance()
         }
         fn seek(&mut self, target: DocId) -> DocId {
+            self.calls.seeks.fetch_add(1, Ordering::Relaxed);
             self.inner.seek(target)
         }
         fn doc(&self) -> DocId {
@@ -1743,6 +1945,218 @@ mod tests {
         }
     }
 
+    fn exhaustion_order_terms() -> Vec<Box<dyn Query>> {
+        vec![
+            Box::new(FixedQuery::new(vec![(0, 0.0), (12_000, 100_000_000.0)], 2)),
+            Box::new(FixedQuery::new(vec![(9000, 4.0)], 1)),
+            Box::new(FixedQuery::new(vec![(0, 0.0), (12_000, 4.0)], 2)),
+            Box::new(FixedQuery::new(vec![(4500, 4.0)], 1)),
+            Box::new(FixedQuery::new(vec![(0, 0.0), (12_000, 4.0)], 2)),
+            Box::new(FixedQuery::new(vec![(0, 0.0), (12_000, 8.0)], 2)),
+        ]
+    }
+
+    #[test]
+    fn all_match_preserves_nested_advance_scores_despite_native_seek_discrepancy() {
+        let rows = vec![("plain", "plain", "plain"); 12_001];
+        let fixture = fixture(&[&rows]);
+        let searcher = fixture.reader.searcher();
+        let terms: Vec<Box<dyn Query>> = vec![
+            Box::new(BooleanQuery::union(exhaustion_order_terms())),
+            Box::new(FixedQuery::new(vec![(12_000, 0.0)], 1)),
+        ];
+        let source =
+            FusedCoverageQuery::new(terms.iter().map(|query| query.box_clone()).collect(), true);
+        let seeking = native_coverage(&terms, true);
+        // Expanded BM25 families contain native unions. Seeking the family to
+        // 12000 exhausts children in a different order than advancing through
+        // its 4500/9000 windows, changing f32 sums before the outer intersection.
+        assert_eq!(
+            top(&searcher, &source),
+            vec![(200_000_032.0, DocAddress::new(0, 12_000))]
+        );
+        assert_eq!(
+            top(&searcher, seeking.as_ref()),
+            vec![(200_000_016.0, DocAddress::new(0, 12_000))]
+        );
+    }
+
+    #[test]
+    fn any_match_filtered_seek_preserves_intervening_window_exhaustion_order() {
+        let rows = vec![("plain", "plain", "plain"); 12_001];
+        let fixture = fixture(&[&rows]);
+        let searcher = fixture.reader.searcher();
+        for boost in [0.0, 1.0, 2.375] {
+            let query = BoostQuery::new(
+                Box::new(FusedCoverageQuery::new(exhaustion_order_terms(), false)),
+                boost,
+            );
+            let survivors: Vec<_> = top(&searcher, &query)
+                .into_iter()
+                .filter(|(_, address)| address.doc_id == 12_000)
+                .collect();
+            if boost == 1.0 {
+                assert_eq!(survivors, vec![(100_000_016.0, DocAddress::new(0, 12_000))]);
+            }
+            let filtered = BooleanQuery::new(vec![
+                (Occur::Must, Box::new(query)),
+                (
+                    Occur::Must,
+                    Box::new(ConstScoreQuery::new(
+                        Box::new(FixedQuery::new(vec![(12_000, 1.0)], 1)),
+                        0.0,
+                    )),
+                ),
+            ]);
+            assert_eq!(top(&searcher, &filtered), survivors);
+            assert_eq!(searcher.search(&filtered, &Count).unwrap(), 1);
+        }
+        let native = BooleanQuery::union(exhaustion_order_terms());
+        let weight = native
+            .weight(EnableScoring::enabled_from_searcher(&searcher))
+            .unwrap();
+        let mut scorer = weight.scorer(&searcher.segment_readers()[0], 1.0).unwrap();
+        assert_eq!(scorer.seek(12_000), 12_000);
+        assert_eq!(
+            scorer.score(),
+            100_000_008.0,
+            "native skip is not equivalent"
+        );
+    }
+
+    #[test]
+    fn any_match_buffers_one_window_and_stops_when_traversal_stops() {
+        let rows = vec![("plain", "plain", "plain"); 20_000];
+        let fixture = fixture(&[&rows]);
+        let searcher = fixture.reader.searcher();
+        for enabled in [true, false] {
+            let dense = FixedQuery::new((0..20_000).map(|doc| (doc, 0.25)).collect(), 20_000);
+            let sparse = FixedQuery::new(vec![(1, 0.5), (9000, 1.0)], 2);
+            let calls = [dense.calls.clone(), sparse.calls.clone()];
+            let query = FusedCoverageQuery::new(vec![Box::new(dense), Box::new(sparse)], false);
+            let scoring = if enabled {
+                EnableScoring::enabled_from_searcher(&searcher)
+            } else {
+                EnableScoring::disabled_from_searcher(&searcher)
+            };
+            let weight = query.weight(scoring).unwrap();
+            let mut scorer = weight.scorer(&searcher.segment_readers()[0], 1.0).unwrap();
+            assert_eq!(scorer.doc(), 0);
+            assert_eq!(calls[0].advances.load(Ordering::Relaxed), 4096);
+            assert_eq!(calls[1].advances.load(Ordering::Relaxed), 1);
+            assert_eq!(scorer.seek(4095), 4095);
+            assert_eq!(calls[0].advances.load(Ordering::Relaxed), 4096);
+            assert_eq!(scorer.advance(), 4096);
+            assert_eq!(calls[0].advances.load(Ordering::Relaxed), 8192);
+            assert_eq!(scorer.score(), if enabled { 0.25 } else { 1.0 });
+            // Explicit termination must not consume the rest of either child.
+            assert_eq!(scorer.seek(TERMINATED), TERMINATED);
+            assert_eq!(scorer.advance(), TERMINATED);
+            assert_eq!(scorer.seek(0), TERMINATED);
+            assert_eq!(scorer.score(), 0.0);
+            for (call, advances) in [(&calls[0], 8192), (&calls[1], 1)] {
+                assert_eq!(call.weights.load(Ordering::Relaxed), 1);
+                assert_eq!(call.scorers.load(Ordering::Relaxed), 1);
+                assert_eq!(call.advances.load(Ordering::Relaxed), advances);
+                assert_eq!(call.seeks.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    call.scores.load(Ordering::Relaxed),
+                    if enabled { advances } else { 0 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_match_empty_or_exhausted_lead_does_not_drain_dense_child() {
+        let rows = vec![("plain", "plain", "plain"); 20_000];
+        let fixture = fixture(&[&rows]);
+        let searcher = fixture.reader.searcher();
+        for enabled in [true, false] {
+            for lead_hits in [Vec::new(), vec![(0, 1.0), (99, 1.0)]] {
+                let dense = FixedQuery::new((100..20_000).map(|doc| (doc, 1.0)).collect(), 20_000);
+                let calls = dense.calls.clone();
+                let query = FusedCoverageQuery::new(
+                    vec![Box::new(dense), Box::new(FixedQuery::new(lead_hits, 2))],
+                    true,
+                );
+                let scoring = if enabled {
+                    EnableScoring::enabled_from_searcher(&searcher)
+                } else {
+                    EnableScoring::disabled_from_searcher(&searcher)
+                };
+                let weight = query.weight(scoring).unwrap();
+                let mut scorer = weight.scorer(&searcher.segment_readers()[0], 1.0).unwrap();
+                assert_eq!(scorer.doc(), TERMINATED);
+                assert_eq!(scorer.seek(0), TERMINATED);
+                assert_eq!(scorer.advance(), TERMINATED);
+                assert_eq!(scorer.score(), 0.0);
+                assert_eq!(calls.weights.load(Ordering::Relaxed), 1);
+                assert_eq!(calls.scorers.load(Ordering::Relaxed), 1);
+                assert_eq!(calls.advances.load(Ordering::Relaxed), 0);
+                assert_eq!(calls.seeks.load(Ordering::Relaxed), 0);
+                assert_eq!(calls.scores.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn all_match_scores_complete_matches_once_and_leaves_dense_tail_unread() {
+        let rows = vec![("plain", "plain", "plain"); 20_000];
+        let fixture = fixture(&[&rows]);
+        let searcher = fixture.reader.searcher();
+        for enabled in [true, false] {
+            let dense = FixedQuery::new((0..20_000).map(|doc| (doc, 1.0)).collect(), 20_000);
+            let rare = FixedQuery::new(vec![(200, 2.0), (9000, 2.0)], 2);
+            let calls = [dense.calls.clone(), rare.calls.clone()];
+            let query = FusedCoverageQuery::new(vec![Box::new(dense), Box::new(rare)], true);
+            let scoring = if enabled {
+                EnableScoring::enabled_from_searcher(&searcher)
+            } else {
+                EnableScoring::disabled_from_searcher(&searcher)
+            };
+            let weight = query.weight(scoring).unwrap();
+            let mut scorer = weight.scorer(&searcher.segment_readers()[0], 1.0).unwrap();
+            assert_eq!(scorer.cost(), 2, "rarest child drives the intersection");
+            assert_eq!(scorer.doc(), 200);
+            assert_eq!(
+                calls[0].advances.load(Ordering::Relaxed),
+                if enabled { 200 } else { 0 }
+            );
+            assert_eq!(calls[0].scores.load(Ordering::Relaxed), 0);
+            assert_eq!(calls[1].scores.load(Ordering::Relaxed), 0);
+            for (matched, doc) in [(1, 200), (2, 9000)] {
+                assert_eq!(scorer.doc(), doc);
+                assert_eq!(scorer.score(), if enabled { 6.0 } else { 1.0 });
+                assert_eq!(scorer.seek(doc), doc);
+                assert_eq!(scorer.score(), if enabled { 6.0 } else { 1.0 });
+                for call in &calls {
+                    assert_eq!(
+                        call.scores.load(Ordering::Relaxed),
+                        if enabled { matched } else { 0 }
+                    );
+                }
+                scorer.advance();
+            }
+            assert_eq!(scorer.doc(), TERMINATED);
+            assert_eq!(scorer.seek(TERMINATED), TERMINATED);
+            assert_eq!(scorer.advance(), TERMINATED);
+            assert_eq!(scorer.score(), 0.0);
+            assert_eq!(
+                calls[0].advances.load(Ordering::Relaxed),
+                if enabled { 9000 } else { 0 }
+            );
+            assert_eq!(
+                calls[0].seeks.load(Ordering::Relaxed),
+                if enabled { 0 } else { 2 }
+            );
+            for call in &calls {
+                assert_eq!(call.weights.load(Ordering::Relaxed), 1);
+                assert_eq!(call.scorers.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
     #[test]
     fn fused_builds_each_occurrence_weight_scorer_and_score_once_including_duplicates() {
         let fixture = fixture_for_exact();
@@ -1758,6 +2172,7 @@ mod tests {
                 call.scorers.store(0, Ordering::Relaxed);
                 call.scores.store(0, Ordering::Relaxed);
                 call.advances.store(0, Ordering::Relaxed);
+                call.seeks.store(0, Ordering::Relaxed);
             }
             let scoring = if enabled {
                 EnableScoring::enabled_from_searcher(&searcher)

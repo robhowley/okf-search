@@ -5,12 +5,13 @@
 //! This module deliberately uses the original annotation policy, not retrieval.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use levenshtein_automata::{DFA, Distance};
 use tantivy::index::SegmentId;
 use tantivy::query::{EnableScoring, Query};
 use tantivy::schema::IndexRecordOption;
-use tantivy::{DocAddress, DocSet, Searcher, TERMINATED, TantivyError};
+use tantivy::{DocAddress, DocSet, IndexReader, Searcher, SegmentReader, TERMINATED, TantivyError};
 
 use super::{
     Candidate, EngineError, Fields, QueryPlan, SearchField, field_probe, fuzzy_builder,
@@ -18,69 +19,75 @@ use super::{
 };
 
 const FIELD_COUNT: usize = SearchField::ALL.len();
-type FieldTerms = [Vec<u32>; FIELD_COUNT];
 
 struct SegmentTerms {
     id: SegmentId,
-    delete_opstamp: Option<tantivy::Opstamp>,
-    documents: Vec<FieldTerms>,
+    vocabulary: Box<[String]>,
+    // Document-major field ranges, including deleted slots. Postings membership
+    // is immutable; liveness belongs to the selected searcher's reader instead.
+    offsets: Box<[usize]>,
+    term_ids: Box<[u32]>,
 }
 
-pub(super) struct ForwardFields {
-    generation_id: u64,
-    vocabulary: Vec<String>,
-    segments: Vec<SegmentTerms>,
-}
-
-impl ForwardFields {
-    pub(super) fn build(searcher: &Searcher, fields: &Fields) -> tantivy::Result<Self> {
-        let mut interned: HashMap<String, u32> = HashMap::new();
-        let mut segments = Vec::with_capacity(searcher.segment_readers().len());
-        for reader in searcher.segment_readers() {
-            // Include deleted slots: Basic postings retain native local DocIds.
-            let mut documents: Vec<FieldTerms> = (0..reader.max_doc())
-                .map(|_| std::array::from_fn(|_| Vec::new()))
-                .collect();
-            for field in SearchField::ALL {
-                let inverted = reader.inverted_index(fields.searchable(field))?;
-                let mut stream = inverted.terms().stream()?;
-                while stream.advance() {
-                    let text = std::str::from_utf8(stream.key()).map_err(|error| {
-                        TantivyError::InvalidArgument(format!(
-                            "invalid UTF-8 indexed annotation term: {error}"
-                        ))
+impl SegmentTerms {
+    fn build(reader: &SegmentReader, fields: &Fields) -> tantivy::Result<Self> {
+        let mut offsets = vec![0usize; reader.max_doc() as usize * FIELD_COUNT + 1];
+        // Count then fill flat ranges. Two postings passes avoid a temporary Vec
+        // per document/field and keep each field's dictionary traversal order.
+        for field in SearchField::ALL {
+            let inverted = reader.inverted_index(fields.searchable(field))?;
+            let mut stream = inverted.terms().stream()?;
+            while stream.advance() {
+                let mut postings = inverted
+                    .read_postings_from_terminfo(stream.value(), IndexRecordOption::Basic)?;
+                while postings.doc() != TERMINATED {
+                    let slot = postings.doc() as usize * FIELD_COUNT + field_index(field);
+                    let count = offsets.get_mut(slot + 1).ok_or_else(|| {
+                        TantivyError::InvalidArgument(
+                            "forward annotation posting exceeds segment max_doc".to_owned(),
+                        )
                     })?;
-                    let id = match interned.get(text) {
-                        Some(id) => *id,
-                        None => {
-                            let id = u32::try_from(interned.len()).map_err(|_| {
-                                TantivyError::InvalidArgument(
-                                    "forward annotation vocabulary exceeds u32 IDs".to_owned(),
-                                )
-                            })?;
-                            interned.insert(text.to_owned(), id);
-                            id
-                        }
-                    };
-                    let mut postings = inverted
-                        .read_postings_from_terminfo(stream.value(), IndexRecordOption::Basic)?;
-                    while postings.doc() != TERMINATED {
-                        let terms =
-                            documents.get_mut(postings.doc() as usize).ok_or_else(|| {
-                                TantivyError::InvalidArgument(
-                                    "forward annotation posting exceeds segment max_doc".to_owned(),
-                                )
-                            })?;
-                        terms[field_index(field)].push(id);
-                        postings.advance();
-                    }
+                    *count += 1;
+                    postings.advance();
                 }
             }
-            segments.push(SegmentTerms {
-                id: reader.segment_id(),
-                delete_opstamp: reader.delete_opstamp(),
-                documents,
-            });
+        }
+        for slot in 1..offsets.len() {
+            offsets[slot] += offsets[slot - 1];
+        }
+        let mut term_ids = vec![0; *offsets.last().unwrap()];
+        let mut cursors = offsets[..offsets.len() - 1].to_vec();
+        let mut interned: HashMap<String, u32> = HashMap::new();
+        for field in SearchField::ALL {
+            let inverted = reader.inverted_index(fields.searchable(field))?;
+            let mut stream = inverted.terms().stream()?;
+            while stream.advance() {
+                let text = std::str::from_utf8(stream.key()).map_err(|error| {
+                    TantivyError::InvalidArgument(format!(
+                        "invalid UTF-8 indexed annotation term: {error}"
+                    ))
+                })?;
+                let id = match interned.get(text) {
+                    Some(id) => *id,
+                    None => {
+                        let id = u32::try_from(interned.len()).map_err(|_| {
+                            TantivyError::InvalidArgument(
+                                "forward annotation vocabulary exceeds u32 IDs".to_owned(),
+                            )
+                        })?;
+                        interned.insert(text.to_owned(), id);
+                        id
+                    }
+                };
+                let mut postings = inverted
+                    .read_postings_from_terminfo(stream.value(), IndexRecordOption::Basic)?;
+                while postings.doc() != TERMINATED {
+                    let slot = postings.doc() as usize * FIELD_COUNT + field_index(field);
+                    term_ids[cursors[slot]] = id;
+                    cursors[slot] += 1;
+                    postings.advance();
+                }
+            }
         }
         // Move strings, retaining neither a second copy nor the build-time map.
         let mut vocabulary = vec![String::new(); interned.len()];
@@ -88,24 +95,64 @@ impl ForwardFields {
             vocabulary[id as usize] = text;
         }
         Ok(Self {
-            generation_id: searcher.generation().generation_id(),
-            vocabulary,
+            id: reader.segment_id(),
+            vocabulary: vocabulary.into_boxed_slice(),
+            offsets: offsets.into_boxed_slice(),
+            term_ids: term_ids.into_boxed_slice(),
+        })
+    }
+
+    fn terms(&self, doc: u32, field: SearchField) -> &[u32] {
+        let slot = doc as usize * FIELD_COUNT + field_index(field);
+        &self.term_ids[self.offsets[slot]..self.offsets[slot + 1]]
+    }
+}
+
+pub(super) struct ForwardFields {
+    // Each engine owns one reader. Its clones share the current Searcher, so
+    // snapshot identity also scopes reuse without trusting copied segment IDs.
+    reader: IndexReader,
+    snapshot: Searcher,
+    segments: Vec<Arc<SegmentTerms>>,
+}
+
+impl ForwardFields {
+    pub(super) fn build(
+        reader: &IndexReader,
+        fields: &Fields,
+        previous: Option<&Self>,
+    ) -> tantivy::Result<Self> {
+        let snapshot = reader.searcher();
+        let reusable: HashMap<_, _> = previous
+            .filter(|old| std::ptr::eq(old.reader.searcher().generation(), snapshot.generation()))
+            .into_iter()
+            .flat_map(|old| &old.segments)
+            .map(|segment| (segment.id, segment))
+            .collect();
+        let mut segments = Vec::with_capacity(snapshot.segment_readers().len());
+        for segment in snapshot.segment_readers() {
+            let membership = match reusable.get(&segment.segment_id()) {
+                Some(cached)
+                    if cached.offsets.len() == segment.max_doc() as usize * FIELD_COUNT + 1 =>
+                {
+                    Arc::clone(cached)
+                }
+                _ => Arc::new(SegmentTerms::build(segment, fields)?),
+            };
+            // Ordinals belong to this snapshot, never to the previous view.
+            segments.push(membership);
+        }
+        Ok(Self {
+            reader: reader.clone(),
+            snapshot,
             segments,
         })
     }
 
     pub(super) fn matches_searcher(&self, searcher: &Searcher) -> bool {
-        self.generation_id == searcher.generation().generation_id()
-            && self.segments.len() == searcher.segment_readers().len()
-            && self
-                .segments
-                .iter()
-                .zip(searcher.segment_readers())
-                .all(|(cached, reader)| {
-                    cached.id == reader.segment_id()
-                        && cached.delete_opstamp == reader.delete_opstamp()
-                        && cached.documents.len() == reader.max_doc() as usize
-                })
+        // Keep the snapshot alive and compare identity, not just generation
+        // numbers (which can coincide across readers and restored engines).
+        std::ptr::eq(self.snapshot.generation(), searcher.generation())
     }
 
     /// The central dispatcher selects this route only for a matching snapshot.
@@ -128,35 +175,31 @@ impl ForwardFields {
             return Ok(results);
         }
         let matchers = annotation_matchers(plan);
-        // Unknown/rejected/accepted bytes belong to this call only. Never scan
-        // the vocabulary or evaluate terms from unselected documents eagerly.
-        let mut accepted = vec![0u8; self.vocabulary.len()];
+        // Only visited segment-local terms allocate request scratch. IDs from
+        // different segment vocabularies must not share acceptance results.
+        let mut accepted = HashMap::new();
         for (candidate, result) in candidates.iter().zip(&mut results) {
             let address = candidate.record.address;
-            let fields =
-                &self.segments[address.segment_ord as usize].documents[address.doc_id as usize];
+            let segment = &self.segments[address.segment_ord as usize];
             for field in &plan.options.fields {
-                if fields[field_index(*field)].iter().any(|id| {
-                    let index = *id as usize;
-                    match accepted[index] {
-                        1 => false,
-                        2 => true,
-                        _ => {
-                            let token = &self.vocabulary[index];
+                if segment.terms(address.doc_id, *field).iter().any(|id| {
+                    *accepted
+                        .entry((address.segment_ord, *id))
+                        .or_insert_with(|| {
+                            let token = &segment.vocabulary[*id as usize];
                             #[cfg(test)]
                             tests::PREDICATE_VISITS.with(|visits| {
                                 visits.borrow_mut().push(token.clone());
                             });
-                            let matches = matchers.iter().any(|matcher| matcher.accepts(token));
-                            accepted[index] = if matches { 2 } else { 1 };
-                            matches
-                        }
-                    }
+                            matchers.iter().any(|matcher| matcher.accepts(token))
+                        })
                 }) {
                     result.push(field.name().to_owned());
                 }
             }
         }
+        #[cfg(test)]
+        tests::ACCEPTANCE_SCRATCH.with(|size| size.set((accepted.len(), accepted.capacity())));
         Ok(results)
     }
 }
@@ -329,7 +372,7 @@ fn record_annotation_work(plan: &QueryPlan, candidates: &[Candidate]) {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
@@ -348,6 +391,7 @@ mod tests {
 
     thread_local! {
         pub(super) static PREDICATE_VISITS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        pub(super) static ACCEPTANCE_SCRATCH: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
 
     fn document(id: &str, text: &str) -> PreparedDocument {
@@ -504,7 +548,7 @@ mod tests {
         let reader: IndexReader = index.reader().unwrap();
         let searcher = reader.searcher();
         assert_eq!(searcher.segment_readers().len(), 3);
-        let view = ForwardFields::build(&searcher, &fields).unwrap();
+        let view = ForwardFields::build(&reader, &fields, None).unwrap();
         let mut selected = candidates(&searcher, &fields);
         selected.retain(|candidate| !candidate.record.document_id.starts_with("2-"));
         selected.reverse();
@@ -549,18 +593,26 @@ mod tests {
                 }
             }
         }
-        // One interned ID is shared across fields and segments, and repeats in
-        // tags do not duplicate a (doc, field, term) membership.
-        assert_eq!(
-            view.vocabulary
-                .iter()
-                .filter(|term| *term == "retrieval")
-                .count(),
-            1
-        );
-        for segment in &view.segments {
-            for document in &segment.documents {
-                for terms in document {
+        // IDs are shared across fields only within their segment. Repeated
+        // tags do not duplicate a (doc, field, term) membership in flat ranges.
+        for (segment, reader) in view.segments.iter().zip(searcher.segment_readers()) {
+            assert_eq!(
+                segment
+                    .vocabulary
+                    .iter()
+                    .filter(|term| *term == "retrieval")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                segment.offsets.len(),
+                reader.max_doc() as usize * FIELD_COUNT + 1
+            );
+            assert_eq!(segment.offsets[0], 0);
+            assert_eq!(*segment.offsets.last().unwrap(), segment.term_ids.len());
+            for doc in 0..reader.max_doc() {
+                for field in SearchField::ALL {
+                    let terms = segment.terms(doc, field);
                     assert_eq!(terms.iter().collect::<HashSet<_>>().len(), terms.len());
                 }
             }
@@ -625,9 +677,17 @@ mod tests {
         writer.commit().unwrap();
         let reader: IndexReader = index.reader().unwrap();
         let searcher = reader.searcher();
-        let view = ForwardFields::build(&searcher, &fields).unwrap();
-        assert!(view.vocabulary.contains(&indexed));
-        assert!(!view.vocabulary.contains(&rejected));
+        let view = ForwardFields::build(&reader, &fields, None).unwrap();
+        assert!(
+            view.segments
+                .iter()
+                .any(|segment| segment.vocabulary.contains(&indexed))
+        );
+        assert!(
+            view.segments
+                .iter()
+                .all(|segment| !segment.vocabulary.contains(&rejected))
+        );
         let selected = candidates(&searcher, &fields);
         let names: Vec<_> = SearchField::ALL.iter().map(|field| field.name()).collect();
         let plan = plan("ret", 0.0, &names, "any");
@@ -661,7 +721,7 @@ mod tests {
         writer.commit().unwrap();
         let reader: IndexReader = index.reader().unwrap();
         let searcher = reader.searcher();
-        let view = ForwardFields::build(&searcher, &fields).unwrap();
+        let view = ForwardFields::build(&reader, &fields, None).unwrap();
         let selected: Vec<_> = candidates(&searcher, &fields)
             .into_iter()
             .filter(|candidate| candidate.record.document_id == "selected")
@@ -674,49 +734,101 @@ mod tests {
             vec![vec!["title", "body"], vec!["title", "body"]],
         );
         PREDICATE_VISITS.with(|visits| assert_eq!(*visits.borrow(), ["aaa"]));
+        ACCEPTANCE_SCRATCH.with(|size| assert_eq!(size.get().0, 1));
         PREDICATE_VISITS.with(|visits| visits.borrow_mut().clear());
         let second = plan("zzz", 0.0, &["title", "body"], "any");
         view.matched_fields(&searcher, &second, &repeated).unwrap();
         PREDICATE_VISITS.with(|visits| assert_eq!(*visits.borrow(), ["aaa", "zzz"]));
+        ACCEPTANCE_SCRATCH.with(|size| assert_eq!(size.get().0, 2));
     }
 
     #[test]
-    fn each_snapshot_guard_dimension_rejects_stale_data() {
-        let (index, mut writer, fields) = fixture();
-        for id in ["one", "two"] {
-            add_document(&writer, &fields, &document(id, "needle")).unwrap();
-            writer.commit().unwrap();
+    fn sparse_acceptance_scales_with_visited_terms_and_separates_segment_local_ids() {
+        let mut sizes = Vec::new();
+        for vocabulary_size in [0, 2048] {
+            let (index, mut writer, fields) = fixture();
+            for (id, token) in [("one", "aaa"), ("two", "zzz")] {
+                let mut value = document(id, token);
+                value.title = token.to_owned();
+                add_document(&writer, &fields, &value).unwrap();
+                let noise = (0..vocabulary_size)
+                    .map(|n| format!("hidden{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                add_document(&writer, &fields, &document(&format!("noise-{id}"), &noise)).unwrap();
+                writer.commit().unwrap();
+            }
+            let reader: IndexReader = index.reader().unwrap();
+            let searcher = reader.searcher();
+            let view = ForwardFields::build(&reader, &fields, None).unwrap();
+            assert!(
+                view.segments
+                    .iter()
+                    .all(|segment| segment.vocabulary.len() >= vocabulary_size)
+            );
+            let mut selected = candidates(&searcher, &fields);
+            selected.retain(|candidate| !candidate.record.document_id.starts_with("noise"));
+            let ids: Vec<_> = selected
+                .iter()
+                .map(|candidate| {
+                    let address = candidate.record.address;
+                    view.segments[address.segment_ord as usize]
+                        .terms(address.doc_id, SearchField::Body)[0]
+                })
+                .collect();
+            assert_eq!(
+                ids[0], ids[1],
+                "same ID denotes different spellings across segments"
+            );
+            let plan = plan("aaa", 0.0, &["title", "body"], "any");
+            for _ in 0..2 {
+                PREDICATE_VISITS.with(|visits| visits.borrow_mut().clear());
+                let results = assert_parity(&view, &searcher, &fields, &plan, &selected);
+                for (candidate, result) in selected.iter().zip(results) {
+                    assert_eq!(
+                        result,
+                        if candidate.record.document_id == "one" {
+                            vec!["title", "body"]
+                        } else {
+                            vec![]
+                        }
+                    );
+                }
+                PREDICATE_VISITS.with(|visits| assert_eq!(visits.borrow().len(), 2));
+                let size = ACCEPTANCE_SCRATCH.with(Cell::get);
+                assert_eq!(size.0, 2);
+                sizes.push(size);
+                selected.reverse();
+            }
         }
+        assert!(
+            sizes.iter().all(|size| *size == sizes[0]),
+            "scratch length and capacity depend on visited terms, not vocabulary size"
+        );
+    }
+
+    #[test]
+    fn identical_segment_ids_and_generations_in_another_reader_cannot_reuse_backing() {
+        let (index, mut writer, fields) = fixture();
+        add_document(&writer, &fields, &document("one", "needle")).unwrap();
+        writer.commit().unwrap();
         let reader: IndexReader = index.reader().unwrap();
         let searcher = reader.searcher();
-        let selected = candidates(&searcher, &fields);
+        let view = ForwardFields::build(&reader, &fields, None).unwrap();
+        assert!(view.matches_searcher(&searcher.clone()));
+        let other_reader: IndexReader = index.reader().unwrap();
+        let other = other_reader.searcher();
+        assert_eq!(searcher.generation(), other.generation());
+        assert!(!view.matches_searcher(&other));
         let plan = plan("needle", 0.0, &["body"], "any");
-        for dimension in ["generation", "count", "order", "id", "delete", "max_doc"] {
-            let mut view = ForwardFields::build(&searcher, &fields).unwrap();
-            match dimension {
-                "generation" => view.generation_id = view.generation_id.wrapping_add(1),
-                "count" => {
-                    view.segments.pop();
-                }
-                "order" => view.segments.swap(0, 1),
-                "id" => view.segments[0].id = SegmentId::generate_random(),
-                "delete" => view.segments[1].delete_opstamp = Some(u64::MAX),
-                "max_doc" => view.segments[1]
-                    .documents
-                    .push(std::array::from_fn(|_| Vec::new())),
-                _ => unreachable!(),
-            }
-            assert!(!view.matches_searcher(&searcher), "{dimension}");
-            assert!(matches!(
-                view.matched_fields(&searcher, &plan, &selected),
-                Err(EngineError::StoredInvariant(_))
-            ));
-            assert_eq!(
-                batched_matched_fields(&searcher, &fields, &plan, &selected).unwrap(),
-                vec![vec!["body"], vec!["body"]],
-                "stale {dimension} has usable fallback",
-            );
-        }
+        let selected = candidates(&other, &fields);
+        assert!(matches!(
+            view.matched_fields(&other, &plan, &selected),
+            Err(EngineError::StoredInvariant(_))
+        ));
+        let rebuilt = ForwardFields::build(&other_reader, &fields, Some(&view)).unwrap();
+        assert!(!Arc::ptr_eq(&view.segments[0], &rebuilt.segments[0]));
+        assert_parity(&rebuilt, &other, &fields, &plan, &selected);
     }
 
     #[test]
@@ -734,7 +846,7 @@ mod tests {
             .try_into()
             .unwrap();
         let old_searcher = reader.searcher();
-        let old_view = ForwardFields::build(&old_searcher, &fields).unwrap();
+        let old_view = ForwardFields::build(&reader, &fields, None).unwrap();
         let old_selected = candidates(&old_searcher, &fields);
         let plan = plan("needle", 0.0, &["body", "title"], "any");
         let before = assert_parity(&old_view, &old_searcher, &fields, &plan, &old_selected);
@@ -751,7 +863,17 @@ mod tests {
         let replaced = reader.searcher();
         assert!(!old_view.matches_searcher(&replaced));
         assert_parity(&old_view, &old_searcher, &fields, &plan, &old_selected);
-        let replaced_view = ForwardFields::build(&replaced, &fields).unwrap();
+        let replaced_view = ForwardFields::build(&reader, &fields, Some(&old_view)).unwrap();
+        let retained = old_view.segments.iter().find(|old| {
+            replaced_view
+                .segments
+                .iter()
+                .any(|new| Arc::ptr_eq(old, new))
+        });
+        assert!(
+            retained.is_some(),
+            "unchanged segment backing survives replacement"
+        );
         let selected = candidates(&replaced, &fields);
         assert_eq!(
             assert_parity(&replaced_view, &replaced, &fields, &plan, &selected),
@@ -763,7 +885,13 @@ mod tests {
         reader.reload().unwrap();
         let removed = reader.searcher();
         assert!(!replaced_view.matches_searcher(&removed));
-        let removed_view = ForwardFields::build(&removed, &fields).unwrap();
+        let removed_view = ForwardFields::build(&reader, &fields, Some(&replaced_view)).unwrap();
+        assert!(removed_view.segments.iter().all(|new| {
+            replaced_view
+                .segments
+                .iter()
+                .any(|old| Arc::ptr_eq(old, new))
+        }));
         assert_eq!(
             assert_parity(
                 &removed_view,
@@ -782,7 +910,7 @@ mod tests {
         reader.reload().unwrap();
         let reinserted = reader.searcher();
         assert!(!removed_view.matches_searcher(&reinserted));
-        let reinserted_view = ForwardFields::build(&reinserted, &fields).unwrap();
+        let reinserted_view = ForwardFields::build(&reader, &fields, Some(&removed_view)).unwrap();
         let selected = candidates(&reinserted, &fields);
         let expected = assert_parity(&reinserted_view, &reinserted, &fields, &plan, &selected);
         assert!(expected.iter().any(|fields| fields == &["body", "title"]));
@@ -796,7 +924,13 @@ mod tests {
         let merged = reader.searcher();
         assert!(!reinserted_view.matches_searcher(&merged));
         assert_eq!(merged.segment_readers().len(), 1);
-        let merged_view = ForwardFields::build(&merged, &fields).unwrap();
+        let merged_view = ForwardFields::build(&reader, &fields, Some(&reinserted_view)).unwrap();
+        assert!(
+            reinserted_view
+                .segments
+                .iter()
+                .all(|old| !Arc::ptr_eq(old, &merged_view.segments[0]))
+        );
         let merged_selected = candidates(&merged, &fields);
         let actual = assert_parity(&merged_view, &merged, &fields, &plan, &merged_selected);
         for (candidate, fields) in merged_selected.iter().zip(actual) {
@@ -806,6 +940,147 @@ mod tests {
                 .unwrap();
             assert_eq!(fields, expected[original]);
         }
+    }
+
+    #[test]
+    fn engine_commits_reuse_unchanged_segments_but_rebuild_new_and_merged_segments() {
+        let mut engine = crate::Engine::new(vec![document("one", "needle")]).unwrap();
+        engine
+            .writer
+            .set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        let original = engine.forward_fields.as_ref().unwrap().segments[0].clone();
+        let old_snapshot = engine.reader.searcher();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("segments.okf");
+        let path = path.to_str().unwrap();
+        let guard = crate::persistence::WriterGuard::acquire(path).unwrap();
+        crate::persistence::Snapshot::capture(&engine)
+            .publish(&guard)
+            .unwrap();
+        let restored = crate::persistence::load(path).unwrap().unwrap();
+        let restored_view = restored.forward_fields.as_ref().unwrap();
+        assert_eq!(restored_view.segments[0].id, original.id);
+        assert!(!Arc::ptr_eq(&restored_view.segments[0], &original));
+        assert!(!restored_view.matches_searcher(&old_snapshot));
+        let rebuilt = ForwardFields::build(
+            &restored.reader,
+            &restored.fields,
+            engine.forward_fields.as_ref(),
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&rebuilt.segments[0], &original));
+        engine.ingest(document("two", "another")).unwrap();
+        let view = engine.forward_fields.as_ref().unwrap();
+        assert!(!view.matches_searcher(&old_snapshot));
+        assert_eq!(view.segments.len(), 2);
+        assert!(view.segments.iter().any(|new| Arc::ptr_eq(new, &original)));
+        let added = view
+            .segments
+            .iter()
+            .find(|new| new.id != original.id)
+            .unwrap();
+        assert!(!Arc::ptr_eq(added, &original));
+        assert!(added.vocabulary.iter().any(|term| term == "another"));
+        assert!(!original.vocabulary.iter().any(|term| term == "another"));
+        let before_reload = view.segments.clone();
+        let before_reload_snapshot = engine.reader.searcher();
+        engine.commit("reload without writes").unwrap();
+        let reloaded = engine.forward_fields.as_ref().unwrap();
+        assert!(!reloaded.matches_searcher(&before_reload_snapshot));
+        assert!(
+            reloaded
+                .segments
+                .iter()
+                .all(|new| before_reload.iter().any(|old| Arc::ptr_eq(new, old)))
+        );
+        let ids = engine._index.searchable_segment_ids().unwrap();
+        engine.writer.merge(&ids).wait().unwrap();
+        engine.commit("merge").unwrap();
+        let merged = engine.forward_fields.as_ref().unwrap();
+        assert_eq!(merged.segments.len(), 1);
+        assert!(
+            before_reload
+                .iter()
+                .all(|old| !Arc::ptr_eq(old, &merged.segments[0]))
+        );
+        let searcher = engine.reader.searcher();
+        assert_parity(
+            merged,
+            &searcher,
+            &engine.fields,
+            &plan("needle another", 0.2, &["title", "body"], "any"),
+            &candidates(&searcher, &engine.fields),
+        );
+    }
+
+    #[test]
+    fn delete_only_reuses_membership_with_current_live_mask_and_changed_ordinals() {
+        let (index, mut writer, fields) = fixture();
+        for batch in 0..3 {
+            for doc in 0..2 {
+                add_document(
+                    &writer,
+                    &fields,
+                    &document(&format!("{batch}-{doc}"), "needle"),
+                )
+                .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let reader: IndexReader = index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()
+            .unwrap();
+        let before = reader.searcher();
+        let old_view = ForwardFields::build(&reader, &fields, None).unwrap();
+        let selected = candidates(&before, &fields);
+        // Removing ordinal zero shifts the other segments. A partial deletion
+        // in the next segment changes its live mask, but not its membership.
+        let deleted = selected
+            .iter()
+            .find(|candidate| candidate.record.address.segment_ord == 1)
+            .unwrap();
+        for candidate in &selected {
+            if candidate.record.address.segment_ord == 0
+                || candidate.record.address == deleted.record.address
+            {
+                writer.delete_term(Term::from_field_text(
+                    fields.document_id,
+                    &candidate.record.document_id,
+                ));
+            }
+        }
+        writer.commit().unwrap();
+        reader.reload().unwrap();
+        let after = reader.searcher();
+        let view = ForwardFields::build(&reader, &fields, Some(&old_view)).unwrap();
+        assert!(!old_view.matches_searcher(&after));
+        assert_eq!(view.segments.len(), 2);
+        let mut changed_ordinal = false;
+        for (new_ord, new) in view.segments.iter().enumerate() {
+            let old_ord = old_view
+                .segments
+                .iter()
+                .position(|old| old.id == new.id)
+                .unwrap();
+            assert!(Arc::ptr_eq(new, &old_view.segments[old_ord]));
+            changed_ordinal |= old_ord != new_ord;
+        }
+        assert!(changed_ordinal);
+        let mut dead = deleted.clone();
+        dead.record.address.segment_ord = view
+            .segments
+            .iter()
+            .position(|segment| segment.id == old_view.segments[1].id)
+            .unwrap() as u32;
+        let plan = plan("needle", 0.0, &["body"], "any");
+        assert!(matches!(
+            view.matched_fields(&after, &plan, &[dead]),
+            Err(EngineError::StoredInvariant(_))
+        ));
+        assert_parity(&view, &after, &fields, &plan, &candidates(&after, &fields));
+        assert_parity(&old_view, &before, &fields, &plan, &selected);
     }
 
     #[test]
@@ -825,7 +1100,7 @@ mod tests {
         writer.commit().unwrap();
         reader.reload().unwrap();
         let searcher = reader.searcher();
-        let view = ForwardFields::build(&searcher, &fields).unwrap();
+        let view = ForwardFields::build(&reader, &fields, None).unwrap();
         let valid = candidates(&searcher, &fields).pop().unwrap();
         let invalid = [
             DocAddress::new(searcher.segment_readers().len() as u32, 0),
@@ -857,15 +1132,15 @@ mod tests {
         writer.commit().unwrap();
         let reader: IndexReader = index.reader().unwrap();
         let empty = reader.searcher();
-        let view = ForwardFields::build(&empty, &fields).unwrap();
-        assert!(view.vocabulary.is_empty());
+        let view = ForwardFields::build(&reader, &fields, None).unwrap();
+        assert!(view.segments.is_empty());
         let nonempty_plan = plan("needle", 0.2, &["body"], "any");
         assert_parity(&view, &empty, &fields, &nonempty_plan, &[]);
         add_document(&writer, &fields, &document("one", "needle")).unwrap();
         writer.commit().unwrap();
         reader.reload().unwrap();
         let searcher = reader.searcher();
-        let view = ForwardFields::build(&searcher, &fields).unwrap();
+        let view = ForwardFields::build(&reader, &fields, None).unwrap();
         let selected = candidates(&searcher, &fields);
         let empty_plan = plan("", 0.2, &["body"], "any");
         PREDICATE_VISITS.with(|visits| visits.borrow_mut().clear());
@@ -900,16 +1175,18 @@ mod tests {
         let searcher = reader.searcher();
         let mut bad_fields = fields.clone();
         bad_fields.resource = fields.staleness_classified;
-        let error = ForwardFields::build(&searcher, &bad_fields).err().unwrap();
+        let error = ForwardFields::build(&reader, &bad_fields, None)
+            .err()
+            .unwrap();
         assert!(
             error
                 .to_string()
                 .contains("invalid UTF-8 indexed annotation term")
         );
-        let mut optional_view = ForwardFields::build(&searcher, &fields).ok();
+        let mut optional_view = ForwardFields::build(&reader, &fields, None).ok();
         assert!(optional_view.is_some());
         // Integration must assign the entire result, not retain the old value.
-        optional_view = ForwardFields::build(&searcher, &bad_fields).ok();
+        optional_view = ForwardFields::build(&reader, &bad_fields, None).ok();
         assert!(optional_view.is_none());
         let plan = plan("needle", 0.0, &["body"], "any");
         let selected: Vec<_> = searcher
@@ -929,7 +1206,7 @@ mod tests {
             vec![vec!["body"]]
         );
         assert_eq!(searcher.search(&AllQuery, &Count).unwrap(), 2);
-        optional_view = ForwardFields::build(&searcher, &fields).ok();
+        optional_view = ForwardFields::build(&reader, &fields, None).ok();
         assert!(
             optional_view.is_some(),
             "later builds recover without poisoning native index"

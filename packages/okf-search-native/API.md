@@ -94,6 +94,7 @@ Unclassified degraded documents match neither staleness branch.
 
 ### Snippets
 
+Snippets use the original query, including common words skipped by search.
 `snippet` shows unhighlighted text from the matching section, near the first
 match in the body. For example, a fuzzy query for `spectrogaph` can show
 `spectrograph` as written in the source. The default window is 240 UTF-16 code
@@ -129,8 +130,10 @@ represents the highest-ranked matching section and has this shape:
 ```
 
 `matchedFields` lists fields with matching text in the order you requested
-them. It can be empty and does not explain the score. Use `path`,
-`headingPath`, `startLine`, and `endLine` to locate the section in the source.
+them, using the original query including common words skipped by search. It
+can omit a field that retrieved the hit or list one that did not. It can be
+empty and does not explain the score. Use `path`, `headingPath`, `startLine`,
+and `endLine` to locate the section in the source.
 
 ## Update and reuse the handle
 
