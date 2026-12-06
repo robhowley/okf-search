@@ -1,11 +1,14 @@
 #![deny(clippy::all)]
 
 mod filesystem;
+mod forward_fields;
 mod persistence;
 mod preparation;
+mod query;
 mod raw_api;
 use napi::{Env, bindgen_prelude::Utf16String};
 use preparation::{PreparationError, PreparedEntry};
+use query::build_query;
 use raw_api::{decode, identity, ingest_result, invalid, preparation_error, prepare, snapshot};
 
 #[cfg(test)]
@@ -23,11 +26,13 @@ use napi::bindgen_prelude::{
 use napi::{Error, Result as NapiResult, Status};
 use napi_derive::napi;
 use parking_lot::Mutex;
-use tantivy::collector::{Count, TopDocs};
+#[cfg(test)]
+use tantivy::collector::TopDocs;
+use tantivy::collector::{Collector, Count, SegmentCollector};
 use tantivy::directory::RamDirectory;
 use tantivy::query::{
-    BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EnableScoring,
-    FastFieldRangeQuery, FuzzyTermQuery, Occur, Query, TermQuery, TermSetQuery,
+    BooleanQuery, BoostQuery, DisjunctionMaxQuery, FastFieldRangeQuery, FuzzyTermQuery, Occur,
+    Query, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TantivyDocument,
@@ -35,7 +40,8 @@ use tantivy::schema::{
 };
 use tantivy::tokenizer::{LowerCaser, MAX_TOKEN_LEN, SimpleTokenizer, TextAnalyzer, TokenStream};
 use tantivy::{
-    DocAddress, DocSet, Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Score, Term,
+    DocAddress, DocId, DocSet, Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Score,
+    SegmentOrdinal, SegmentReader, Term,
 };
 use thiserror::Error as ThisError;
 
@@ -940,35 +946,6 @@ fn field_term_query_text(
     query
 }
 
-fn build_text_query(plan: &QueryPlan, fields: &Fields) -> Option<Box<dyn Query>> {
-    if plan.terms.is_empty() {
-        return None;
-    }
-    let final_index = plan.terms.len() - 1;
-    let term_queries: Vec<Box<dyn Query>> = plan
-        .terms
-        .iter()
-        .enumerate()
-        .map(|(index, term)| {
-            let field_queries: Vec<Box<dyn Query>> = plan
-                .options
-                .fields
-                .iter()
-                .map(|field| {
-                    field_term_query_text(plan, fields, *field, term, index == final_index, true)
-                })
-                .collect();
-            Box::new(BooleanQuery::union(field_queries)) as Box<dyn Query>
-        })
-        .collect();
-    let query: Box<dyn Query> = if plan.options.match_all {
-        Box::new(BooleanQuery::intersection(term_queries))
-    } else {
-        Box::new(BooleanQuery::union(term_queries))
-    };
-    Some(query)
-}
-
 fn exact_values_query(field: Field, values: &BTreeSet<String>) -> Box<dyn Query> {
     Box::new(TermSetQuery::new(
         values
@@ -1037,26 +1014,6 @@ fn build_filter_query(
         1 => clauses.pop(),
         _ => Some(Box::new(BooleanQuery::intersection(clauses))),
     }
-}
-
-fn build_query(plan: &QueryPlan, fields: &Fields) -> Option<Box<dyn Query>> {
-    let text_query = build_text_query(plan, fields)?;
-    let Some(filter_query) =
-        build_filter_query(&plan.options.where_filter, fields, plan.options.as_of_epoch)
-    else {
-        return Some(text_query);
-    };
-
-    // Metadata must constrain the matching document set without changing BM25
-    // scores. A zero-score wrapper makes that invariant explicit even though
-    // several individual filter primitives already happen to score constantly.
-    Some(Box::new(BooleanQuery::new(vec![
-        (Occur::Must, text_query),
-        (
-            Occur::Must,
-            Box::new(ConstScoreQuery::new(filter_query, 0.0)),
-        ),
-    ])))
 }
 
 fn field_probe(plan: &QueryPlan, fields: &Fields, field: SearchField) -> Box<dyn Query> {
@@ -1139,6 +1096,81 @@ struct Candidate {
     record: Record,
 }
 
+// Retain every live match without reserving storage for the corpus.
+struct MatchScores;
+
+struct SegmentMatchScores {
+    ordinal: SegmentOrdinal,
+    matches: Vec<(Score, DocAddress)>,
+}
+
+impl Collector for MatchScores {
+    type Fruit = Vec<(Score, DocAddress)>;
+    type Child = SegmentMatchScores;
+
+    fn for_segment(
+        &self,
+        ordinal: SegmentOrdinal,
+        _reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(SegmentMatchScores {
+            ordinal,
+            matches: Vec::new(),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        true
+    }
+
+    fn collect_segment(
+        &self,
+        weight: &dyn tantivy::query::Weight,
+        ordinal: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<<Self::Child as SegmentCollector>::Fruit> {
+        let mut child = self.for_segment(ordinal, reader)?;
+        // Keep TopDocs(live)'s pinned score path. Its threshold never rises when
+        // retaining all live matches; for_each can use different score arithmetic.
+        let alive = reader.alive_bitset();
+        weight.for_each_pruning(Score::MIN, reader, &mut |doc, score| {
+            if alive.is_none_or(|bits| bits.is_alive(doc)) {
+                child.collect(doc, score);
+            }
+            Score::MIN
+        })?;
+        Ok(child.harvest())
+    }
+
+    fn merge_fruits(
+        &self,
+        segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
+    ) -> tantivy::Result<Self::Fruit> {
+        let mut matches: Vec<_> = segment_fruits.into_iter().flatten().collect();
+        // Match Tantivy 0.26.1: descending partial score order, then address.
+        matches.sort_unstable_by(|(left_score, left_address), (right_score, right_address)| {
+            right_score
+                .partial_cmp(left_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left_address.cmp(right_address))
+        });
+        Ok(matches)
+    }
+}
+
+impl SegmentCollector for SegmentMatchScores {
+    type Fruit = Vec<(Score, DocAddress)>;
+
+    fn collect(&mut self, doc: DocId, score: Score) {
+        self.matches
+            .push((score, DocAddress::new(self.ordinal, doc)));
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        self.matches
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SnippetWorkCounters {
@@ -1157,12 +1189,47 @@ thread_local! {
     static SNIPPET_WORK: RefCell<SnippetWorkCounters> = RefCell::new(SnippetWorkCounters::default());
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct SearchWorkCounters {
+    collections: usize,
+    materialization_windows: usize,
+    stored_record_reads: Vec<DocAddress>,
+    forward_dispatches: usize,
+    fallback_dispatches: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SEARCH_WORK: RefCell<SearchWorkCounters> = RefCell::new(SearchWorkCounters::default());
+    static FORWARD_BUILD_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORWARD_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn build_forward_fields(
+    reader: &IndexReader,
+    fields: &Fields,
+    previous: Option<&forward_fields::ForwardFields>,
+) -> tantivy::Result<forward_fields::ForwardFields> {
+    #[cfg(test)]
+    {
+        FORWARD_BUILD_COUNT.with(|count| count.set(count.get() + 1));
+        if FORWARD_BUILD_FAILURE.with(|fail| fail.replace(false)) {
+            return Err(tantivy::TantivyError::InvalidArgument(
+                "injected optional forward-view build failure".to_owned(),
+            ));
+        }
+    }
+    forward_fields::ForwardFields::build(reader, fields, previous)
+}
+
 struct Engine {
     _index: Index,
     // This is a clone of the directory passed to `_index`; RamDirectory clones
     // share the live file map, so telemetry observes the same files on demand.
     ram_directory: RamDirectory,
     reader: IndexReader,
+    forward_fields: Option<forward_fields::ForwardFields>,
     writer: IndexWriter,
     fields: Fields,
     documents: BTreeMap<String, DocumentState>,
@@ -1192,10 +1259,12 @@ impl Engine {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
         reader.reload()?;
+        let forward_fields = build_forward_fields(&reader, &fields, None).ok();
         Ok(Self {
             _index: index,
             ram_directory,
             reader,
+            forward_fields,
             writer,
             fields,
             documents: states,
@@ -1266,6 +1335,8 @@ impl Engine {
         if let Err(error) = self.reader.reload() {
             return self.poison(format!("{operation} reload failed: {error}"));
         }
+        self.forward_fields =
+            build_forward_fields(&self.reader, &self.fields, self.forward_fields.as_ref()).ok();
         Ok(())
     }
 
@@ -1481,21 +1552,24 @@ impl Engine {
             .saturating_mul(4)
             .max(FETCH_FLOOR)
             .min(live);
+        #[cfg(test)]
+        if let Some(result) = self.query_results.lock().pop_front() {
+            result.map_err(|error| native_error(error.into()))?;
+        }
+        #[cfg(test)]
+        SEARCH_WORK.with(|work| work.borrow_mut().collections += 1);
+        let top = searcher
+            .search(query.as_ref(), &MatchScores)
+            .map_err(|e| native_error(e.into()))?;
+        // Tantivy 0.26.1 sorts by descending score, then DocAddress.
+        // Widen the same immutable result, loading only its newly exposed suffix.
+        let mut materialized = 0;
+        let mut candidates = Vec::with_capacity(fetch.min(top.len()));
         let selected = loop {
-            let requested = fetch.saturating_add(1).min(live);
             #[cfg(test)]
-            if let Some(result) = self.query_results.lock().pop_front() {
-                result.map_err(|error| native_error(error.into()))?;
-            }
-            let top = searcher
-                .search(
-                    query.as_ref(),
-                    &TopDocs::with_limit(requested).order_by_score(),
-                )
-                .map_err(|e| native_error(e.into()))?;
+            SEARCH_WORK.with(|work| work.borrow_mut().materialization_windows += 1);
             let has_more = top.len() > fetch;
-            let mut candidates = Vec::with_capacity(fetch.min(top.len()));
-            for (score, address) in top.iter().take(fetch).copied() {
+            for (score, address) in top.iter().take(fetch).skip(materialized).copied() {
                 let record = match read_record(&searcher, &self.fields, address) {
                     Ok(record) => record,
                     Err(EngineError::StoredInvariant(cause)) => {
@@ -1505,6 +1579,7 @@ impl Engine {
                 };
                 candidates.push(Candidate { score, record });
             }
+            materialized = fetch.min(top.len());
             let ranked = collapse(candidates);
             let enough = ranked.len() >= plan.options.limit;
             let boundary = enough.then(|| ranked[plan.options.limit - 1].score);
@@ -1518,6 +1593,8 @@ impl Engine {
             if next == fetch {
                 break ranked;
             }
+            // A discarded section cannot beat its document's retained winner later.
+            candidates = ranked;
             fetch = next;
         };
 
@@ -1539,14 +1616,37 @@ impl Engine {
                 }
             };
 
-        match selected
+        let annotations = match self.selected_annotations(&searcher, &plan, &selected) {
+            Ok(annotations) => annotations,
+            Err(EngineError::StoredInvariant(cause)) => {
+                return self.poison(cause).map_err(native_error);
+            }
+            Err(error) => return Err(native_error(error)),
+        };
+        Ok(selected
             .into_iter()
-            .map(|candidate| to_hit(&searcher, &self.fields, &plan, &snippet_terms, candidate))
-            .collect::<Result<Vec<_>, _>>()
+            .zip(annotations)
+            .map(|(candidate, fields)| to_hit(&plan, &snippet_terms, candidate, fields))
+            .collect())
+    }
+
+    fn selected_annotations(
+        &self,
+        searcher: &tantivy::Searcher,
+        plan: &QueryPlan,
+        selected: &[Candidate],
+    ) -> Result<Vec<Vec<String>>, EngineError> {
+        forward_fields::validate_selected_addresses(searcher, selected)?;
+        if let Some(view) = &self.forward_fields
+            && view.matches_searcher(searcher)
         {
-            Ok(hits) => Ok(hits),
-            Err(EngineError::StoredInvariant(cause)) => self.poison(cause).map_err(native_error),
-            Err(error) => Err(native_error(error)),
+            #[cfg(test)]
+            SEARCH_WORK.with(|work| work.borrow_mut().forward_dispatches += 1);
+            view.matched_fields(searcher, plan, selected)
+        } else {
+            #[cfg(test)]
+            SEARCH_WORK.with(|work| work.borrow_mut().fallback_dispatches += 1);
+            forward_fields::batched_matched_fields(searcher, &self.fields, plan, selected)
         }
     }
 }
@@ -1803,6 +1903,8 @@ fn read_record(
     fields: &Fields,
     address: DocAddress,
 ) -> Result<Record, EngineError> {
+    #[cfg(test)]
+    SEARCH_WORK.with(|work| work.borrow_mut().stored_record_reads.push(address));
     let doc = searcher.doc::<TantivyDocument>(address)?;
     let start_line = required_u64(&doc, fields.start_line, "start_line")?;
     let end_line = required_u64(&doc, fields.end_line, "end_line")?;
@@ -1903,60 +2005,13 @@ fn make_snippet(text: &str, anchor: Option<usize>, max_length: usize) -> String 
     snippet
 }
 
-fn matched_fields(
-    searcher: &tantivy::Searcher,
-    fields: &Fields,
-    plan: &QueryPlan,
-    address: DocAddress,
-    section_id: &str,
-) -> Vec<String> {
-    #[cfg(not(test))]
-    let _ = section_id;
-
-    plan.options
-        .fields
-        .iter()
-        .copied()
-        .filter(|field| {
-            #[cfg(test)]
-            SNIPPET_WORK.with(|work| {
-                let mut work = work.borrow_mut();
-                work.matched_field_probes += 1;
-                work.matched_field_probe_identities
-                    .push((section_id.to_owned(), field.name().to_owned()));
-            });
-            let probe = field_probe(plan, fields, *field);
-            query_matches_address(searcher, probe.as_ref(), address)
-        })
-        .map(|field| field.name().to_owned())
-        .collect()
-}
-
-fn query_matches_address(
-    searcher: &tantivy::Searcher,
-    query: &dyn Query,
-    address: DocAddress,
-) -> bool {
-    let Ok(weight) = query.weight(EnableScoring::disabled_from_searcher(searcher)) else {
-        return false;
-    };
-    let reader = searcher.segment_reader(address.segment_ord);
-    let Ok(mut scorer) = weight.scorer(reader, 1.0) else {
-        return false;
-    };
-    let current = scorer.doc();
-    current <= address.doc_id && scorer.seek(address.doc_id) == address.doc_id
-}
-
 fn to_hit(
-    searcher: &tantivy::Searcher,
-    fields: &Fields,
     plan: &QueryPlan,
     snippet_terms: &[SnippetTerm<'_>],
     candidate: Candidate,
-) -> Result<SearchHit, EngineError> {
+    matched_fields: Vec<String>,
+) -> SearchHit {
     let record = candidate.record;
-    let matched_fields = matched_fields(searcher, fields, plan, record.address, &record.section_id);
     let anchor = {
         #[cfg(test)]
         {
@@ -1967,7 +2022,7 @@ fn to_hit(
             snippet_anchor(&record.text, snippet_terms)
         }
     };
-    Ok(SearchHit {
+    SearchHit {
         document_id: record.document_id,
         title: record.title,
         section_id: record.section_id,
@@ -1979,7 +2034,7 @@ fn to_hit(
         start_line: record.start_line,
         end_line: record.end_line,
         snippet: make_snippet(&record.text, anchor, plan.options.snippet_length),
-    })
+    }
 }
 
 fn native_error(error: EngineError) -> Error {
@@ -4066,12 +4121,11 @@ mod tests {
         );
         let mut fuzzy = search_options(&["body"], "any");
         fuzzy.fuzzy = Some(Either::B(0.2));
-        assert_eq!(
+        assert!(
             engine
                 .search("rexxieval", Some(fuzzy))
-                .expect("distance two")
-                .len(),
-            1
+                .expect("nine scalars at .2 allow only one edit")
+                .is_empty()
         );
 
         let hit = engine
@@ -4209,6 +4263,649 @@ mod tests {
                 "unexpected error: {error}"
             );
         }
+    }
+
+    fn reset_search_work() {
+        SEARCH_WORK.with(|work| *work.borrow_mut() = SearchWorkCounters::default());
+        reset_snippet_work();
+    }
+
+    fn assert_current_view(engine: &Engine) {
+        assert!(
+            engine
+                .forward_fields
+                .as_ref()
+                .expect("automatic view")
+                .matches_searcher(&engine.reader.searcher())
+        );
+        assert!(engine.poisoned.lock().is_none());
+    }
+
+    fn assert_annotation_route(engine: &Engine, query: &str, forward: bool) {
+        reset_search_work();
+        let hits = engine
+            .search(query, Some(search_options(&["body"], "any")))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].matched_fields, ["body"]);
+        assert!(hits[0].snippet.contains(query));
+        SEARCH_WORK.with(|work| {
+            let work = work.borrow();
+            assert_eq!(work.forward_dispatches, usize::from(forward));
+            assert_eq!(work.fallback_dispatches, usize::from(!forward));
+        });
+        assert!(engine.poisoned.lock().is_none());
+    }
+
+    #[test]
+    fn match_score_storage_grows_only_with_actual_matches() {
+        let mut documents = (0..512)
+            .map(|i| document(section(&format!("unmatched{i}"), "plain")))
+            .collect::<Vec<_>>();
+        documents.push(document(section("matched", "needle")));
+        let engine = Engine::new(documents).unwrap();
+        let searcher = engine.reader.searcher();
+        assert_eq!(searcher.num_docs(), 513);
+
+        for (text, expected) in [("needle", 1), ("absent", 0)] {
+            let plan = snippet_plan(text, 0.0, &["body"], "any");
+            let query = build_query(&plan, &engine.fields).unwrap();
+            let weight = query
+                .weight(tantivy::query::EnableScoring::enabled_from_searcher(
+                    &searcher,
+                ))
+                .unwrap();
+            let mut fruits = Vec::new();
+            for (ordinal, reader) in searcher.segment_readers().iter().enumerate() {
+                let child = MatchScores.for_segment(ordinal as u32, reader).unwrap();
+                assert_eq!(child.matches.capacity(), 0, "no corpus-sized reservation");
+                let matches = MatchScores
+                    .collect_segment(weight.as_ref(), ordinal as u32, reader)
+                    .unwrap();
+                assert!(matches.capacity() <= 4 * matches.len());
+                fruits.push(matches);
+            }
+            let matches = MatchScores.merge_fruits(fruits).unwrap();
+            assert_eq!(matches.len(), expected);
+            assert!(matches.capacity() <= 4 * expected);
+            assert_eq!(
+                matches,
+                searcher.search(query.as_ref(), &MatchScores).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn match_scores_preserve_topdocs_score_bits_ties_filters_and_deletions() {
+        let (schema, fields) = schema();
+        let index = Index::create_in_ram(schema);
+        index.tokenizers().register(TOKENIZER, analyzer());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        let mut id = 0;
+        for _ in 0..2 {
+            // Keep the singleton DisMax score-path discrepancy fixture, plus ties
+            // across physical segments and genuine text matches rejected by type.
+            for (title, body) in [("ev", "ev"), ("ev", "plain"), ("plain", "ev")] {
+                for document_type in ["Note", "Article"] {
+                    let mut doc = TantivyDocument::default();
+                    doc.add_text(fields.section_id, id.to_string());
+                    doc.add_text(fields.title, title);
+                    doc.add_text(fields.body, body);
+                    doc.add_text(fields.type_exact, document_type);
+                    writer.add_document(doc).unwrap();
+                    id += 1;
+                }
+            }
+            writer.commit().unwrap();
+        }
+        writer.delete_term(Term::from_field_text(fields.section_id, "0"));
+        writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 2);
+        assert_eq!(searcher.num_docs(), 11);
+        assert!(
+            searcher
+                .segment_readers()
+                .iter()
+                .any(|r| r.num_deleted_docs() > 0)
+        );
+
+        for mode in ["any", "all"] {
+            for text in ["ev", "ev plain", "ev plaim"] {
+                for document_type in [None, Some("Note"), Some("missing")] {
+                    let mut plan = snippet_plan(text, 0.2, &["title", "body"], mode);
+                    if let Some(document_type) = document_type {
+                        plan.options.where_filter.types = Some([document_type.to_owned()].into());
+                    }
+                    let query = build_query(&plan, &fields).unwrap();
+                    let expected = searcher
+                        .search(
+                            query.as_ref(),
+                            &TopDocs::with_limit(searcher.num_docs() as usize).order_by_score(),
+                        )
+                        .unwrap();
+                    let actual = searcher.search(query.as_ref(), &MatchScores).unwrap();
+                    let bits = |hits: &[(Score, DocAddress)]| {
+                        hits.iter()
+                            .map(|(score, address)| (score.to_bits(), *address))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(
+                        bits(&actual),
+                        bits(&expected),
+                        "{mode} {text} {document_type:?}"
+                    );
+                    assert!(actual.iter().all(|(_, address)| {
+                        !searcher
+                            .segment_reader(address.segment_ord)
+                            .is_deleted(address.doc_id)
+                    }));
+                    if document_type == Some("missing") {
+                        assert!(actual.is_empty());
+                        assert_eq!(actual.capacity(), 0);
+                    } else {
+                        assert!(!actual.is_empty());
+                        assert!(actual.windows(2).any(|pair| pair[0].0 == pair[1].0));
+                        assert!(actual.windows(2).all(|pair| {
+                            pair[0].0 > pair[1].0
+                                || (pair[0].0 == pair[1].0 && pair[0].1 < pair[1].1)
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_collection_survives_crowding_equal_scores_and_all_limit_prefixes() {
+        let mut crowded = document(strict_section("crowded", "needle"));
+        crowded.sections = (0..140)
+            .map(|i| {
+                let mut value = section("crowded", "needle");
+                value.section_id = format!("crowded#{i:03}");
+                value
+            })
+            .collect();
+        let mut documents = vec![crowded];
+        documents
+            .extend((0..105).map(|i| document(strict_section(&format!("doc{i:03}"), "needle"))));
+        let mut degraded = document(strict_section("000-degraded", "needle"));
+        degraded.conformance = "degraded".into();
+        degraded.status = None;
+        degraded.trust_tier = None;
+        degraded.staleness_classified = false;
+        degraded.diagnostics.push(Diagnostic {
+            code: "ERR_OKF_FIELD".into(),
+            message: "fixture".into(),
+            field: Some("status".into()),
+            path: degraded.path.clone(),
+        });
+        documents.push(degraded);
+        // The lexically first section arrives last, after several fetch windows.
+        documents.push(document(strict_section("000-winner", "needle")));
+        let mut engine = Engine::new(documents).unwrap();
+        let mut options = search_options(&["body"], "any");
+        options.limit = Some(1000.0);
+        let full = engine.search("needle", Some(options)).unwrap();
+        assert_eq!(full.len(), 108);
+        assert_eq!(full[0].document_id, "000-winner");
+        assert_eq!(full.last().unwrap().document_id, "000-degraded");
+        assert_eq!(full[1].section_id, "crowded#000");
+        assert!(full.iter().all(|hit| hit.score == full[0].score));
+        for limit in [1, 2, 5, 10, 100] {
+            for mode in ["any", "all"] {
+                let view = if mode == "all" {
+                    engine.forward_fields.take()
+                } else {
+                    None
+                };
+                reset_search_work();
+                let mut options = search_options(&["body"], mode);
+                options.limit = Some(limit as f64);
+                let hits = engine.search("needle", Some(options)).unwrap();
+                assert_eq!(format!("{hits:?}"), format!("{:?}", &full[..limit]));
+                SEARCH_WORK.with(|work| {
+                    let work = work.borrow();
+                    assert_eq!(work.collections, 1);
+                    assert!(work.materialization_windows >= if limit == 100 { 1 } else { 2 });
+                    assert_eq!(
+                        work.stored_record_reads.len(),
+                        engine.reader.searcher().num_docs() as usize
+                    );
+                    // Every score ties, so Tantivy's output is in DocAddress order.
+                    // Strict ordering also proves no record was read twice across windows.
+                    assert!(
+                        work.stored_record_reads
+                            .windows(2)
+                            .all(|pair| pair[0] < pair[1])
+                    );
+                    assert_eq!(work.forward_dispatches, usize::from(mode == "any"));
+                    assert_eq!(work.fallback_dispatches, usize::from(mode == "all"));
+                });
+                if mode == "all" {
+                    engine.forward_fields = view;
+                }
+                let work = snippet_work();
+                assert_eq!(work.body_scans, limit);
+                assert_eq!(work.matched_field_probes, limit);
+                assert_eq!(
+                    work.scanned_sections,
+                    hits.iter()
+                        .map(|hit| hit.section_id.clone())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn widening_reads_a_corrupt_record_only_when_its_prefix_is_exposed() {
+        let mut crowded = document(strict_section("crowded", "corruptneedle corruptneedle"));
+        crowded.sections = (0..FETCH_FLOOR)
+            .map(|i| {
+                let mut value = section("crowded", "corruptneedle corruptneedle");
+                value.section_id = format!("crowded#{i:03}");
+                value
+            })
+            .collect();
+        let mut engine = Engine::new(vec![crowded]).unwrap();
+        add_record_without_title(&mut engine);
+        let mut options = search_options(&["body"], "any");
+        options.limit = Some(1.0);
+        reset_search_work();
+        let hits = engine
+            .search("corruptneedle", Some(options.clone()))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].section_id, "crowded#000");
+        assert!(engine.poisoned.lock().is_none());
+        SEARCH_WORK.with(|work| {
+            let work = work.borrow();
+            assert_eq!(work.materialization_windows, 1);
+            assert_eq!(work.stored_record_reads.len(), FETCH_FLOOR);
+        });
+
+        options.limit = Some(2.0);
+        reset_search_work();
+        assert_napi_unusable(engine.search("corruptneedle", Some(options)));
+        assert!(engine.poisoned.lock().is_some());
+        SEARCH_WORK.with(|work| {
+            let work = work.borrow();
+            assert_eq!(work.collections, 1);
+            assert_eq!(work.materialization_windows, 2);
+            assert_eq!(work.stored_record_reads.len(), FETCH_FLOOR + 1);
+            assert_eq!(
+                work.stored_record_reads
+                    .iter()
+                    .collect::<HashSet<_>>()
+                    .len(),
+                FETCH_FLOOR + 1
+            );
+            assert_eq!(work.forward_dispatches, 0);
+            assert_eq!(work.fallback_dispatches, 0);
+        });
+        assert_eq!(snippet_work(), SnippetWorkCounters::default());
+    }
+
+    #[test]
+    fn matching_type_rejections_do_no_annotation_work_or_change_survivor_scores() {
+        let accepted = document(strict_section("accepted", "needle retrieval"));
+        let mut rejected = document(strict_section("rejected", "needle retrieval"));
+        rejected.document_type = "Decision".into();
+        let mut engine = Engine::new(vec![accepted, rejected]).unwrap();
+        for forward in [true, false] {
+            let view = if forward {
+                None
+            } else {
+                engine.forward_fields.take()
+            };
+            for mode in ["any", "all"] {
+                // Two occurrences exercise fused scoring, including fuzzy expansion.
+                // The singleton can match only through fuzzy expansion, not exact/prefix.
+                for (query, ratio) in [
+                    ("needle retrieval", 0.0),
+                    ("needle rexrieval", 0.2),
+                    ("rexrieval", 0.2),
+                ] {
+                    let mut options = search_options(&["body"], mode);
+                    options.fuzzy = Some(Either::B(ratio));
+                    let baseline = engine.search(query, Some(options.clone())).unwrap();
+                    assert_eq!(
+                        baseline
+                            .iter()
+                            .map(|hit| hit.document_id.as_str())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from(["accepted", "rejected"]),
+                        "both types must match {query:?} in {mode} mode"
+                    );
+                    let survivor = baseline
+                        .iter()
+                        .find(|hit| hit.document_id == "accepted")
+                        .unwrap();
+                    let mut filter = where_filter();
+                    filter.types = Some(vec!["Note".into()]);
+                    options.where_filter = Some(filter);
+                    reset_search_work();
+                    let hits = engine.search(query, Some(options.clone())).unwrap();
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].score.to_bits(), survivor.score.to_bits());
+                    assert_eq!(format!("{:?}", hits[0]), format!("{survivor:?}"));
+                    let work = snippet_work();
+                    assert_eq!(work.body_scans, 1);
+                    assert_eq!(work.scanned_sections, ["accepted#root"]);
+                    assert_eq!(work.matched_field_probes, 1);
+                    assert_eq!(
+                        work.matched_field_probe_identities,
+                        [("accepted#root".into(), "body".into())]
+                    );
+                    SEARCH_WORK.with(|work| {
+                        let work = work.borrow();
+                        assert_eq!(work.collections, 1);
+                        assert_eq!(work.stored_record_reads.len(), 1);
+                        assert_eq!(work.forward_dispatches, usize::from(forward));
+                        assert_eq!(work.fallback_dispatches, usize::from(!forward));
+                    });
+
+                    options.where_filter.as_mut().unwrap().types = Some(vec!["missing".into()]);
+                    reset_search_work();
+                    assert!(engine.search(query, Some(options)).unwrap().is_empty());
+                    assert_eq!(snippet_work(), SnippetWorkCounters::default());
+                    SEARCH_WORK.with(|work| {
+                        let work = work.borrow();
+                        assert_eq!(work.collections, 1);
+                        assert!(work.stored_record_reads.is_empty());
+                    });
+                }
+            }
+            if !forward {
+                engine.forward_fields = view;
+            }
+        }
+    }
+
+    #[test]
+    fn empty_filtered_and_zero_limit_searches_do_no_selected_hit_work() {
+        for documents in [vec![], vec![document(strict_section("only", "needle"))]] {
+            let engine = Engine::new(documents).unwrap();
+            assert_current_view(&engine);
+            for query in ["", "absent"] {
+                reset_search_work();
+                let mut options = search_options(&["body"], "all");
+                let mut filter = where_filter();
+                filter.types = Some(vec!["missing".into()]);
+                options.where_filter = Some(filter);
+                assert!(engine.search(query, Some(options)).unwrap().is_empty());
+                assert_eq!(snippet_work(), SnippetWorkCounters::default());
+                SEARCH_WORK.with(|work| {
+                    assert_eq!(
+                        work.borrow().collections,
+                        usize::from(!query.is_empty() && !engine.documents.is_empty())
+                    )
+                });
+            }
+            reset_search_work();
+            let mut options = search_options(&["body"], "any");
+            options.limit = Some(0.0);
+            options.where_filter = Some(where_filter());
+            assert!(engine.search("needle", Some(options)).unwrap().is_empty());
+            SEARCH_WORK.with(|work| assert_eq!(work.borrow().collections, 0));
+            assert_eq!(snippet_work(), SnippetWorkCounters::default());
+        }
+    }
+
+    #[test]
+    fn central_dispatch_uses_absent_or_stale_view_and_checks_addresses_first() {
+        let mut engine = Engine::new(vec![document(strict_section("selected", "needle"))]).unwrap();
+        assert_annotation_route(&engine, "needle", true);
+        let stale = engine.forward_fields.take();
+        assert_annotation_route(&engine, "needle", false);
+        engine
+            .ingest(document(strict_section("selected", "replacementneedle")))
+            .unwrap();
+        assert_current_view(&engine);
+        engine.forward_fields = stale;
+        assert!(
+            !engine
+                .forward_fields
+                .as_ref()
+                .unwrap()
+                .matches_searcher(&engine.reader.searcher())
+        );
+        assert_annotation_route(&engine, "replacementneedle", false);
+
+        let searcher = engine.reader.searcher();
+        let plan = snippet_plan("replacementneedle", 0.2, &["body"], "any");
+        let query = build_query(&plan, &engine.fields).unwrap();
+        let (score, address) = searcher
+            .search(query.as_ref(), &TopDocs::with_limit(1).order_by_score())
+            .unwrap()[0];
+        let candidate = Candidate {
+            score,
+            record: read_record(&searcher, &engine.fields, address).unwrap(),
+        };
+        let expected = engine
+            .selected_annotations(&searcher, &plan, std::slice::from_ref(&candidate))
+            .unwrap();
+        assert_eq!(expected, [vec!["body".to_owned()]]);
+        for route in 0..3 {
+            engine.forward_fields = match route {
+                0 => None,
+                1 => build_forward_fields(&engine.reader, &engine.fields, None).ok(),
+                _ => {
+                    let other = Engine::new(vec![]).unwrap();
+                    other.forward_fields
+                }
+            };
+            reset_search_work();
+            assert_eq!(
+                engine
+                    .selected_annotations(&searcher, &plan, std::slice::from_ref(&candidate))
+                    .unwrap(),
+                expected
+            );
+            SEARCH_WORK.with(|work| {
+                assert_eq!(work.borrow().forward_dispatches, usize::from(route == 1));
+                assert_eq!(work.borrow().fallback_dispatches, usize::from(route != 1));
+            });
+            for address in [
+                DocAddress::new(u32::MAX, 0),
+                DocAddress::new(candidate.record.address.segment_ord, u32::MAX),
+            ] {
+                let mut invalid = candidate.clone();
+                invalid.record.address = address;
+                reset_search_work();
+                assert!(matches!(
+                    engine.selected_annotations(&searcher, &plan, &[invalid]),
+                    Err(EngineError::StoredInvariant(_))
+                ));
+                SEARCH_WORK.with(|work| {
+                    assert_eq!(work.borrow().forward_dispatches, 0);
+                    assert_eq!(work.borrow().fallback_dispatches, 0);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_view_tracks_mutations_deleted_slots_merge_and_reload() {
+        let mut engine = Engine::new(vec![
+            document(strict_section("changing", "oldneedle")),
+            document(strict_section("retained", "retainedneedle")),
+        ])
+        .unwrap();
+        engine
+            .writer
+            .set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        let segments = engine._index.searchable_segment_ids().unwrap();
+        if segments.len() > 1 {
+            engine.writer.merge(&segments).wait().unwrap();
+            engine.commit("initial fixture merge").unwrap();
+        }
+        assert_current_view(&engine);
+        let old_searcher = engine.reader.searcher();
+        let old_view = engine.forward_fields.take().unwrap();
+        engine
+            .ingest(document(strict_section("changing", "newneedle")))
+            .unwrap();
+        assert_current_view(&engine);
+        assert!(!old_view.matches_searcher(&engine.reader.searcher()));
+        assert!(old_view.matches_searcher(&old_searcher));
+        let searcher = engine.reader.searcher();
+        assert!(
+            searcher
+                .segment_readers()
+                .iter()
+                .map(|r| u64::from(r.max_doc()))
+                .sum::<u64>()
+                > searcher.num_docs()
+        );
+        let deleted = searcher
+            .segment_readers()
+            .iter()
+            .enumerate()
+            .find_map(|(ord, reader)| {
+                (0..reader.max_doc())
+                    .find(|doc| reader.is_deleted(*doc))
+                    .map(|doc| DocAddress::new(ord as u32, doc))
+            })
+            .unwrap();
+        let invalid = Candidate {
+            score: 1.0,
+            record: read_record(&searcher, &engine.fields, deleted).unwrap(),
+        };
+        let plan = snippet_plan("oldneedle", 0.0, &["body"], "any");
+        let view = engine.forward_fields.take();
+        assert!(matches!(
+            engine.selected_annotations(&searcher, &plan, std::slice::from_ref(&invalid)),
+            Err(EngineError::StoredInvariant(_))
+        ));
+        engine.forward_fields = view;
+        assert!(matches!(
+            engine.selected_annotations(&searcher, &plan, &[invalid]),
+            Err(EngineError::StoredInvariant(_))
+        ));
+        assert_annotation_route(&engine, "newneedle", true);
+        assert!(
+            engine
+                .search("oldneedle", Some(search_options(&["body"], "any")))
+                .unwrap()
+                .is_empty()
+        );
+        let builds = FORWARD_BUILD_COUNT.with(|count| count.get());
+        assert!(!engine.remove("absent").unwrap());
+        let mut rejected = document(strict_section("changing", "rejectedneedle"));
+        rejected.path = "changed-path.md".into();
+        assert!(matches!(
+            engine.ingest(rejected),
+            Err(EngineError::Invalid(_))
+        ));
+        assert_eq!(FORWARD_BUILD_COUNT.with(|count| count.get()), builds);
+        assert_current_view(&engine);
+        assert_annotation_route(&engine, "newneedle", true);
+        assert!(engine.remove("changing").unwrap());
+        assert_current_view(&engine);
+        assert!(
+            engine
+                .search("newneedle", Some(search_options(&["body"], "any")))
+                .unwrap()
+                .is_empty()
+        );
+        engine
+            .ingest(document(strict_section("changing", "reinsertedneedle")))
+            .unwrap();
+        assert_current_view(&engine);
+        assert_annotation_route(&engine, "reinsertedneedle", true);
+        let stale = engine.forward_fields.take().unwrap();
+        let segments = engine._index.searchable_segment_ids().unwrap();
+        assert!(segments.len() > 1);
+        engine.writer.merge(&segments).wait().unwrap();
+        engine.commit("merge and reload").unwrap();
+        assert_current_view(&engine);
+        assert!(!stale.matches_searcher(&engine.reader.searcher()));
+        assert_annotation_route(&engine, "reinsertedneedle", true);
+        assert_annotation_route(&engine, "retainedneedle", true);
+        engine.commit("manual reload without writes").unwrap();
+        assert_current_view(&engine);
+        assert_annotation_route(&engine, "reinsertedneedle", true);
+    }
+
+    #[test]
+    fn optional_view_failure_discards_old_view_without_new_poison_and_recovers() {
+        FORWARD_BUILD_FAILURE.with(|fail| fail.set(true));
+        let mut engine =
+            Engine::new(vec![document(strict_section("changing", "firstneedle"))]).unwrap();
+        assert!(engine.forward_fields.is_none());
+        assert_annotation_route(&engine, "firstneedle", false);
+        engine
+            .ingest(document(strict_section("changing", "secondneedle")))
+            .unwrap();
+        assert_current_view(&engine);
+        assert_annotation_route(&engine, "secondneedle", true);
+        FORWARD_BUILD_FAILURE.with(|fail| fail.set(true));
+        engine
+            .ingest(document(strict_section("changing", "thirdneedle")))
+            .unwrap();
+        assert!(
+            engine.forward_fields.is_none(),
+            "failed build must discard the previous view"
+        );
+        assert_annotation_route(&engine, "thirdneedle", false);
+        assert!(
+            engine
+                .search("secondneedle", Some(search_options(&["body"], "any")))
+                .unwrap()
+                .is_empty()
+        );
+        engine
+            .ingest(document(strict_section("retained", "retainedneedle")))
+            .unwrap();
+        assert_current_view(&engine);
+        FORWARD_BUILD_FAILURE.with(|fail| fail.set(true));
+        assert!(engine.remove("changing").unwrap());
+        assert!(engine.forward_fields.is_none());
+        assert_annotation_route(&engine, "retainedneedle", false);
+        engine
+            .ingest(document(strict_section("changing", "recoveredneedle")))
+            .unwrap();
+        assert_current_view(&engine);
+        assert_annotation_route(&engine, "recoveredneedle", true);
+    }
+
+    #[test]
+    fn raw_and_directory_preparation_get_automatic_views_including_empty_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = filesystem::prepare_directory(root.path()).unwrap();
+        let engine = Engine::new(
+            empty
+                .into_iter()
+                .map(PreparedEntry::into_document)
+                .collect::<Result<_, _>>()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_current_view(&engine);
+        let markdown = "---\ntype: note\nstatus: invalid\n---\n# Raw\n\nrawneedle";
+        std::fs::write(root.path().join("raw.md"), markdown).unwrap();
+        let entries = filesystem::prepare_directory(root.path()).unwrap();
+        let engine = Engine::new(
+            entries
+                .into_iter()
+                .map(PreparedEntry::into_document)
+                .collect::<Result<_, _>>()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_current_view(&engine);
+        assert_annotation_route(&engine, "rawneedle", true);
+        let raw = prepare(("raw.md".to_owned().into(), markdown.to_owned().into()))
+            .unwrap()
+            .into_document()
+            .unwrap();
+        let native = NativeOkfSearch::from_prepared(vec![raw]).unwrap();
+        assert_current_view(&native.inner.lock());
+        assert_annotation_route(&native.inner.lock(), "rawneedle", true);
     }
 
     #[test]

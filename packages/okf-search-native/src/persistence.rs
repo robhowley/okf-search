@@ -639,12 +639,19 @@ fn restore(
             "missing inventory records".into(),
         ));
     }
-    drop(searcher);
     let writer = index.writer(WRITER_HEAP_BYTES)?;
+    // Only load keeps the restored engine; save validates and discards it.
+    let forward_fields = if reconstruct_section_ids {
+        super::build_forward_fields(&reader, &fields, None).ok()
+    } else {
+        None
+    };
+    drop(searcher);
     Ok(Engine {
         _index: index,
         ram_directory: directory,
         reader,
+        forward_fields,
         writer,
         fields,
         documents,
@@ -765,6 +772,93 @@ mod tests {
         output.extend_from_slice(&bytes[28 + length..]);
         resign(&mut output);
         output
+    }
+
+    #[test]
+    fn restored_views_are_optional_recoverable_and_never_serialized() {
+        let temp = tempfile::tempdir().unwrap();
+        let first_path = temp.path().join("first.okf").to_str().unwrap().to_owned();
+        let second_path = temp.path().join("second.okf").to_str().unwrap().to_owned();
+        let mut source = engine("original");
+        let builds = crate::FORWARD_BUILD_COUNT.with(|count| count.get());
+        save(&source, &first_path);
+        let original_view = source.forward_fields.take().unwrap();
+        // Save validates without building a view, regardless of the source view.
+        save(&source, &second_path);
+        assert_eq!(crate::FORWARD_BUILD_COUNT.with(|count| count.get()), builds);
+        assert_eq!(
+            std::fs::read(&first_path).unwrap(),
+            std::fs::read(&second_path).unwrap()
+        );
+        assert!(original_view.matches_searcher(&source.reader.searcher()));
+        assert!(source.poisoned.lock().is_none());
+
+        crate::FORWARD_BUILD_FAILURE.with(|fail| fail.set(true));
+        let mut restored = load(&first_path).unwrap().unwrap();
+        assert_eq!(
+            crate::FORWARD_BUILD_COUNT.with(|count| count.get()),
+            builds + 1
+        );
+        assert!(!crate::FORWARD_BUILD_FAILURE.with(|fail| fail.get()));
+        assert!(restored.forward_fields.is_none());
+        crate::SEARCH_WORK.with(|work| *work.borrow_mut() = Default::default());
+        let hits = restored.search("persistence", None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].matched_fields, ["body"]);
+        crate::SEARCH_WORK.with(|work| assert_eq!(work.borrow().fallback_dispatches, 1));
+        assert!(restored.poisoned.lock().is_none());
+        let id = document("original").document_id;
+        let mut replacement = document("original");
+        replacement.sections[0].text = "replacementneedle".into();
+        restored.ingest(replacement).unwrap();
+        assert!(
+            restored
+                .forward_fields
+                .as_ref()
+                .unwrap()
+                .matches_searcher(&restored.reader.searcher())
+        );
+        let hits = restored.search("replacementneedle", None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].matched_fields, ["body"]);
+        assert!(restored.search("persistence", None).unwrap().is_empty());
+        assert!(restored.remove(&id).unwrap());
+        assert!(
+            restored
+                .forward_fields
+                .as_ref()
+                .unwrap()
+                .matches_searcher(&restored.reader.searcher())
+        );
+        assert!(
+            restored
+                .search("replacementneedle", None)
+                .unwrap()
+                .is_empty()
+        );
+        restored.ingest(document("original")).unwrap();
+        assert!(
+            restored
+                .forward_fields
+                .as_ref()
+                .unwrap()
+                .matches_searcher(&restored.reader.searcher())
+        );
+        save(&restored, &second_path);
+        let healthy = load(&second_path).unwrap().unwrap();
+        assert!(
+            healthy
+                .forward_fields
+                .as_ref()
+                .unwrap()
+                .matches_searcher(&healthy.reader.searcher())
+        );
+        crate::SEARCH_WORK.with(|work| *work.borrow_mut() = Default::default());
+        assert_eq!(
+            healthy.search("persistence", None).unwrap()[0].matched_fields,
+            ["body"]
+        );
+        crate::SEARCH_WORK.with(|work| assert_eq!(work.borrow().forward_dispatches, 1));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -9,6 +10,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -75,6 +77,60 @@ afterEach(async () => {
 });
 
 describe("public persistence lifecycle", () => {
+  it("loads a baseline-created format-3 cache without its source and supports later mutations", async () => {
+    const fixture = new URL("./fixtures/i15-baseline-format3/", import.meta.url);
+    const expected = JSON.parse(await readFile(new URL("expected.json", fixture), "utf8"));
+    const fixturePath = fileURLToPath(new URL("baseline.okf", fixture));
+    const bytes = await readFile(fixturePath);
+    expect(bytes.subarray(0, 8).toString()).toBe("OKFCACHE");
+    expect(bytes.readUInt32LE(8)).toBe(3);
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(expected.cacheSha256);
+    expect(expected.baseline).toBe("297d1ba920f2b1d7479d39d09f39215cdfa5b0e1");
+
+    const { directory } = await workspace();
+    const missingSource = join(directory, "source-does-not-exist");
+    const index = await openOkf(missingSource, { cachePath: fixturePath });
+    expect(index.indexStats().logical).toEqual(expected.logical);
+    expect(index.listTypes()).toEqual(expected.types);
+    expect(index.listDegradedDocuments()).toEqual(expected.degraded);
+    for (const { query, options, hits } of expected.queries) {
+      const actual = index.search(query, options);
+      expect(actual.map(({ score, ...hit }) => {
+        // Baseline ranking scores are deliberately not an I15 oracle.
+        expect(Number.isFinite(score)).toBe(true);
+        expect(score).toBeGreaterThan(0);
+        return hit;
+      })).toEqual(hits);
+    }
+
+    const replacement = {
+      path: "strict.md",
+      markdown: concept("type: note\ntitle: quartz\ntags: [quartz]", "quartz"),
+    };
+    index.ingest(replacement);
+    expect(index.search("oldcachemarker", { fields: ["body"] })).toEqual([]);
+    const options = { fields: ["tags", "body", "title"], fuzzy: false } as const;
+    const replaced = index.search("quartz", options);
+    expect(replaced).toHaveLength(1);
+    expect(replaced[0]!.matchedFields).toEqual(["tags", "body", "title"]);
+    expect(() => index.ingest({ path: "strict.md", markdown: "not frontmatter" }))
+      .toThrowError(OkfError);
+    expect(index.search("quartz", options)).toEqual(replaced);
+    expect(index.remove("strict.md")).toBe(true);
+    expect(index.remove("strict.md")).toBe(false);
+    expect(index.search("quartz", options)).toEqual([]);
+    index.ingest(replacement);
+    expect(index.search("quartz", options)[0]!.matchedFields).toEqual(["tags", "body", "title"]);
+
+    const newCache = join(directory, "post-restore.okf");
+    await index.save(newCache);
+    const restored = await openOkf(missingSource, { cachePath: newCache });
+    expect(restored.indexStats().logical).toEqual(index.indexStats().logical);
+    expect(restored.search("quartz", options)).toEqual(index.search("quartz", options));
+    expect(await readFile(fixturePath)).toEqual(bytes);
+    await expect(stat(missingSource)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("keeps no-cache opens in memory and publishes a missing cache before resolving", async () => {
     const { root, directory } = await workspace();
     await writeCollection(root, {

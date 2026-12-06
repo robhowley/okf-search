@@ -12,16 +12,51 @@ return `[]`. Matching is case-insensitive for searchable text fields.
 | --- | --- | --- |
 | `limit` | `10` | Maximum number of returned documents. Must be a finite, non-negative integer; `0` returns `[]`. |
 | `snippetLength` | `240` | Maximum section-text window in UTF-16 code units (like JavaScript `String.length`). Must be a positive safe integer; ellipsis overhead is excluded. |
-| `match` | `"any"` | `"any"` matches at least one query term; `"all"` requires every term across the selected fields of one section. |
-| `fields` | All eight fields | Search `resource`, `title`, `heading`, `description`, `tags`, `type`, `sources`, and `body`. The array must be non-empty. |
-| `boost` | See below | Set a field's ranking weight. Values must be between `0.1` and `10`, inclusive. |
+| `match` | `"any"` | `"any"` requires at least one term to match. `"all"` requires all terms left after removing common words to match within the same section, across any of the selected fields. |
+| `fields` | All eight fields | Search `resource`, `title`, `heading`, `description`, `tags`, `type`, `sources`, and `body`. The array must be non-empty; duplicates are ignored. |
+| `boost` | See below | Adjust how much a field contributes to the score. Base values must be finite and between `0.1` and `10`, inclusive. |
 | `fuzzy` | `false` | `true` uses ratio `0.2`; a number may be any finite value from `0` to `1`. |
 | `where` | No filters | Filter by metadata, staleness, or conformance. Multiple filter properties are combined. |
 | `asOf` | Current time | The `Date` used to evaluate `where.stale`. |
 
-Default boosts: `resource: 6`, `title: 5`, `heading: 4`, `description: 3`,
-`tags: 2`, `type: 1.5`, `sources: 1`, `body: 1`.
-Override individual weights with, for example, `boost: { body: 2 }`.
+### Query matching
+
+Search skips common words such as `the` and `of`. If every word would be
+skipped, search uses the original query terms instead. Matching does not strip
+accents or reduce words to a common root.
+
+The last term after skipping common words also matches exact prefixes if it
+has at least three Unicode code points. For example, `"rollback proce the"`
+can match a section containing `rollback procedure`, even with `fuzzy: false`.
+
+Fuzzy search allows edits within whole words, not prefixes. With `fuzzy: true`,
+terms of 3 to 9 code points allow one edit and longer terms allow two. For a
+positive numeric `fuzzy` value, multiply the term length by that value, round
+down, and use at least one but no more than two edits. Terms shorter than three
+code points must match exactly. Swapping two adjacent code points counts as one
+edit. Setting `fuzzy` to `false` or `0` turns off edits, not exact-prefix
+matching.
+
+### Field boosts
+
+A custom `boost` replaces a field's base value. The effective boost is the
+base value times the multiplier below.
+
+| Field | Base default | Multiplier | Effective default |
+| --- | ---: | ---: | ---: |
+| resource | 6 | 0.50 | 3 |
+| title | 5 | 1.00 | 5 |
+| heading | 4 | 1.25 | 5 |
+| description | 3 | 1.25 | 3.75 |
+| tags | 2 | 0.50 | 1 |
+| type | 1.5 | 1.00 | 1.5 |
+| sources | 1 | 0.50 | 0.5 |
+| body | 1 | 2.00 | 2 |
+
+For example, `boost: { description: 4 }` gives an effective description boost
+of `5`.
+
+### Filters
 
 `where` supports `types`, `tagsAny`, `statuses`, `trustTiers`, `stale`, and
 `conformance`. `statuses` accepts `draft`, `stable`, or `deprecated`;
@@ -48,35 +83,23 @@ console.log(filteredHits.map(({ path, snippet }) => ({ path, snippet })));
 Type, tag, status, trust-tier, and conformance values are exact and
 case-sensitive. Values within one filter array are alternatives (OR); filter
 properties are combined with AND. Empty filter arrays impose no restriction.
+Filters restrict which results are returned without changing their scores.
 
-The final query term also gets prefix matching when it has at least three
-characters. For example, `"rollback proce"` can match `procedure`; earlier
-terms are never prefixes, and a one- or two-character final term is not a
-prefix. This prefix behavior remains enabled when fuzzy matching is `false`.
-
-### Staleness filter details
+#### Staleness filter details
 
 `stale: true` selects classified documents whose `staleAfter` is at or before
 `asOf`. `stale: false` selects classified documents that are not stale at
 `asOf`; a classified document without a stale deadline matches this branch.
 Unclassified degraded documents match neither staleness branch.
 
-
-### Fuzzy edit-distance details
-
-With fuzzy matching enabled, the backend adds edit-distance candidates. A
-numeric `fuzzy` value is a ratio: the allowed distance is rounded from
-`termLength * ratio` and clamped to one or two edits. `fuzzy: false` and
-`fuzzy: 0` disable those edit-distance candidates but do not disable final-term
-prefix matching. When fuzzy matching is enabled, the final-term prefix query
-uses the same edit distance.
-
 ### Snippets
 
-`snippet` is an excerpt from the matching section, positioned near its first
-body-text match using the same fuzzy and prefix rules as search. It preserves
-the original text without highlighting: for example, a fuzzy query for
-`spectrogaph` can show `spectrograph` in the snippet.
+Snippets use the original query, including common words skipped by search.
+`snippet` shows unhighlighted text from the matching section, near the first
+match in the body. For example, a fuzzy query for `spectrogaph` can show
+`spectrograph` as written in the source. The default window is 240 UTF-16 code
+units, including up to 80 before the match. Ellipses do not count toward the
+limit.
 
 If `body` is excluded from `fields`, or no body text matches, the snippet comes
 from the beginning of the section.
@@ -106,8 +129,11 @@ represents the highest-ranked matching section and has this shape:
 }
 ```
 
-`matchedFields` lists the selected fields that matched. `headingPath` and the
-line bounds identify the section; `snippet` is text from that section.
+`matchedFields` lists fields with matching text in the order you requested
+them, using the original query including common words skipped by search. It
+can omit a field that retrieved the hit or list one that did not. It can be
+empty and does not explain the score. Use `path`, `headingPath`, `startLine`,
+and `endLine` to locate the section in the source.
 
 ## Update and reuse the handle
 
@@ -184,16 +210,15 @@ interface OkfOpenOptions {
 ```
 
 - **Cache hit:** an existing cache is loaded directly. The source `root` is not
-  accessed, does not need to exist, and is not used to rebase saved identities.
+  accessed and need not exist. Results use the paths and content saved in the
+  cache, even if the source files have changed.
 - **Cache miss:** only a genuinely missing destination counts as a miss. Parent
   directories are created, the collection is built from `root`, and the
   complete cache is published before `openOkf` resolves.
 - **Reject:** existing directories, dangling links, corrupt or incompatible
   files, and other read failures reject instead of triggering a hidden rebuild.
-- **Compatibility:** cache metadata records the supported format, schema,
-  analyzer, preparation, and Tantivy compatibility revisions. Unsupported
-  metadata reports `ERR_OKF_CACHE_INCOMPATIBLE`; damaged contents report
-  `ERR_OKF_CACHE_INVALID`.
+- **Compatibility:** unsupported cache formats or versions report
+  `ERR_OKF_CACHE_INCOMPATIBLE`. Damaged contents report `ERR_OKF_CACHE_INVALID`.
 
 A missing-cache open takes the same sibling writer lock as `save`. If another
 writer holds that destination claim, it rejects with `ERR_OKF_CACHE_BUSY` rather

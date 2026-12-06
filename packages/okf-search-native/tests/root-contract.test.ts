@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 
+import { NativeOkfSearch } from "../native.cjs";
+import type { PreparedDocument, SearchBoost, SearchOptions } from "../native.cjs";
+
 import {
   createOkfSearch,
   validateOkfDocument,
@@ -667,5 +670,244 @@ describe("friendly search behavior", () => {
       field: "path",
     });
     expect(index.search("save-healthy")).toHaveLength(1);
+  });
+});
+
+describe("fixed I15 public search contracts", () => {
+  it("returns complete ordered hits with the best section and requested annotation order", () => {
+    const index = createOkfSearch([
+      {
+        path: "a.md",
+        markdown: concept("type: note\ntitle: Harbor ledger",
+          "# Intro\nquiet water\n\n## Ledger\nharbor ledger"),
+      },
+      {
+        path: "b.md",
+        markdown: concept("type: note\ntitle: Other", "harbor ledger"),
+      },
+    ]);
+    const hits = index.search("harbor ledger", {
+      match: "all",
+      fields: ["body", "heading", "body", "title"],
+      boost: { title: 10, body: 0.1, heading: 0.1 },
+    });
+
+    expect(hits).toEqual([
+      {
+        documentId: "a", title: "Harbor ledger", sectionId: "a#intro-ledger",
+        score: expect.any(Number), conformance: "strict",
+        matchedFields: ["body", "heading", "title"], headingPath: "Intro > Ledger",
+        path: "a.md", startLine: 8, endLine: 9, snippet: "harbor ledger",
+      },
+      {
+        documentId: "b", title: "Other", sectionId: "b#root",
+        score: expect.any(Number), conformance: "strict", matchedFields: ["body"],
+        headingPath: "Other", path: "b.md", startLine: 5, endLine: 5,
+        snippet: "harbor ledger",
+      },
+    ]);
+    for (const hit of hits) {
+      expect(Number.isFinite(hit.score)).toBe(true);
+      expect(hit.score).toBeGreaterThan(0);
+    }
+    expect(hits[0]!.score).toBeGreaterThan(hits[1]!.score);
+  });
+
+  it("applies multipliers to custom boosts and combines fields with tie 0.20", () => {
+    // Identical single-token fields have identical native BM25 statistics.
+    const document: PreparedDocument = {
+      documentId: "signal", path: "signal.md", type: "signal", conformance: "strict",
+      diagnostics: [], title: "signal", tags: ["signal"], status: "stable",
+      stalenessClassified: true, trustTier: "unverified", resource: "signal",
+      description: "signal", sourceText: "signal",
+      sections: [{ sectionId: "signal#root", headingPath: "signal", text: "signal",
+        startLine: 1, endLine: 1 }],
+    };
+    const index = NativeOkfSearch.fromPrepared([document]);
+    const multipliers: Record<keyof SearchBoost, number> = {
+      resource: 0.5, title: 1, heading: 1.25, description: 1.25,
+      tags: 0.5, type: 1, sources: 0.5, body: 2,
+    };
+    const score = (fields: SearchOptions["fields"], boost: SearchBoost) =>
+      index.search("signal", { fields, boost, fuzzy: false })[0]!.score;
+    const title = score(["title"], { title: 4 });
+    const close = (actual: number, expected: number) => {
+      expect(Number.isFinite(actual)).toBe(true);
+      expect(Math.abs(actual - expected)).toBeLessThanOrEqual(
+        2e-6 + 2e-6 * Math.abs(expected),
+      );
+    };
+    for (const [field, multiplier] of Object.entries(multipliers)) {
+      const name = field as keyof SearchBoost;
+      close(score([name], { [name]: 4 }), title * multiplier);
+    }
+    const body = score(["body"], { body: 4 });
+    close(score(["title", "body"], { title: 4, body: 4 }), body + 0.20 * title);
+    const fields: NonNullable<SearchOptions["fields"]> = [
+      "sources", "body", "tags", "resource", "description", "heading", "type", "title", "body",
+    ];
+    expect(index.search("signal", { fields })[0]!.matchedFields).toEqual(fields.slice(0, -1));
+    expect(index.search("signal")).toEqual(index.search("signal", {
+      boost: { resource: 6, title: 5, heading: 4, description: 3,
+        tags: 2, type: 1.5, sources: 1, body: 1 },
+    }));
+  });
+
+  it("removes only frozen retrieval stopwords, retains duplicates, and falls back for stopword-only queries", () => {
+    const index = createOkfSearch([{
+      path: "terms.md", markdown: concept("type: note", "harbor the"),
+    }]);
+    const options = { fields: ["body"], fuzzy: false, match: "all" } as const;
+    const single = index.search("harbor", options)[0]!;
+    const stopwords = "a an and are as at be been but by can could did do does for from had has have how in into is it its of on or our that the their these this to was were what when where which who why will with would";
+    for (const stopword of stopwords.split(" ")) {
+      expect(index.search(`${stopword} harbor`, options).map(({ score }) => score))
+        .toEqual([single.score]);
+    }
+    // 'not' is deliberately not in the frozen list.
+    expect(index.search("not harbor", options)).toEqual([]);
+    expect(index.search("the", options)).toHaveLength(1);
+    expect(index.search("and", options)).toEqual([]);
+    expect(index.search("harbor harbor", options)[0]!.score).toBeCloseTo(4 * single.score, 5);
+    expect(index.search("", { ...options, where: { types: ["note"] } })).toEqual([]);
+    expect(index.search("harbor", { ...options, limit: 0 })).toEqual([]);
+  });
+
+  it("keeps retrieval and annotation/snippet policies deliberately different", () => {
+    const index = createOkfSearch([{
+      path: "disagreement.md",
+      markdown: concept("type: note", `${"lead ".repeat(60)}harborside tail`),
+    }]);
+    const options = { fields: ["body"], fuzzy: false, match: "all", snippetLength: 32 } as const;
+    const hit = index.search("harbor the", options)[0]!;
+    // Retrieval drops 'the', making 'harbor' the exact-prefix occurrence.
+    // Annotation keeps both original terms, so neither marks this body.
+    expect(hit).toEqual({
+      documentId: "disagreement", title: "Disagreement", sectionId: "disagreement#root",
+      score: expect.any(Number), conformance: "strict", matchedFields: [],
+      headingPath: "Disagreement", path: "disagreement.md", startLine: 4, endLine: 4,
+      snippet: `${"lead ".repeat(6)}le…`,
+    });
+    expect(index.search("harbor", options)[0]!.matchedFields).toEqual(["body"]);
+    expect(index.search("harbor", { ...options, snippetLength: 240 })[0]!.snippet)
+      .toContain("harborside");
+  });
+
+  it.each([
+    ["retrieval", "anchor rexri"],
+    ["ab", "anchor ac"],
+  ])("preserves original fuzzy-prefix and short-term annotation for body %s", (body, query) => {
+    const index = createOkfSearch([{
+      path: "annotation.md",
+      markdown: concept("type: note\ntitle: anchor", `${"lead ".repeat(70)}${body}`),
+    }]);
+    const options = { fields: ["body", "title"], fuzzy: 0.2, match: "any" } as const;
+    const hit = index.search(query, options)[0]!;
+    expect(hit.matchedFields).toEqual(["body", "title"]);
+    expect(hit.snippet).toContain(body);
+    expect(hit.snippet.startsWith("…")).toBe(true);
+    // The title retrieves this hit. Neither body satisfies I15 retrieval alone.
+    expect(index.search(query.split(" ")[1]!, { fields: ["body"], fuzzy: 0.2 })).toEqual([]);
+  });
+
+  it("retains stopwords for annotations after removing them from retrieval", () => {
+    const index = createOkfSearch([{
+      path: "annotation-stopword.md",
+      // Only the original stopword can anchor the body, beyond the fallback window.
+      markdown: concept("type: note\ntitle: harbor", `${"lead ".repeat(70)}the stopword-marker`),
+    }]);
+    const options = { fields: ["body", "title"], match: "all", fuzzy: false } as const;
+    const hit = index.search("the harbor", options)[0]!;
+    expect(hit.matchedFields).toEqual(["body", "title"]);
+    expect(hit.snippet).toContain("the stopword-marker");
+    expect(hit.snippet.startsWith("…")).toBe(true);
+    const retrievalOnly = index.search("harbor", options)[0]!;
+    expect(retrievalOnly.matchedFields).toEqual(["title"]);
+    expect(retrievalOnly.snippet).not.toContain("stopword-marker");
+  });
+
+  it.each([
+    ["a", "b", 1, false],
+    ["ab", "ac", 1, false],
+    ["abc", "axc", 0.0001, true],
+    ["abcdefghi", "abxxefghi", 0.2, false],
+    ["abcdefghij", "abxxefghij", 0.2, true],
+    ["retrieval", "rexxieval", 0.2, false],
+    ["甲乙丙丁戊己庚辛壬", "甲乙子丑戊己庚辛壬", 0.2, false],
+    ["甲乙丙丁戊己庚辛壬癸", "甲乙子丑戊己庚辛壬癸", 0.2, true],
+    ["retrieval", "retireval", 0.01, true],
+    ["retrieval", "rexri", 0.2, false],
+    ["retrieval", "retri", 0, true],
+  ])("uses scalar-length floor fuzziness: indexed %s, query %s, ratio %s", (term, query, fuzzy, found) => {
+    const index = createOkfSearch([{
+      path: "fuzzy.md", markdown: concept("type: note", term),
+    }]);
+    const hits = index.search(query, { fields: ["body"], fuzzy });
+    expect(hits).toHaveLength(found ? 1 : 0);
+    if (fuzzy === 0.2) {
+      expect(index.search(query, { fields: ["body"], fuzzy: true })).toEqual(hits);
+    }
+    if (fuzzy === 0) {
+      expect(index.search(query, { fields: ["body"] })).toEqual(hits);
+      expect(index.search(query, { fields: ["body"], fuzzy: false })).toEqual(hits);
+    }
+    if (found) {
+      expect(hits[0]!.matchedFields).toEqual(["body"]);
+      expect(hits[0]!.snippet).toBe(term);
+      expect(Number.isFinite(hits[0]!.score)).toBe(true);
+    }
+  });
+
+  it.each(["any", "all"] as const)("keeps singleton ev scores unchanged by a neutral filter in %s mode", (match) => {
+    const index = createOkfSearch([
+      { path: "both.md", markdown: concept("type: note\ntitle: ev", "ev") },
+      { path: "body.md", markdown: concept("type: note\ntitle: ordinary", "ev") },
+    ]);
+    const options = { fields: ["title", "body"], match, fuzzy: false } as const;
+    const hits = index.search("ev", options);
+    expect(hits.map(({ documentId }) => documentId)).toEqual(["both", "body"]);
+    expect(index.search("ev", { ...options, where: { types: ["note"] } })).toEqual(hits);
+  });
+
+  it("requires all occurrences in one section, allowing cross-field coverage", () => {
+    const index = createOkfSearch([
+      { path: "cross.md", markdown: concept("type: note\ntitle: harbor", "ledger") },
+      { path: "split.md", markdown: concept("type: note", "# First\nharbor\n\n# Second\nledger") },
+      { path: "partial.md", markdown: concept("type: note", "harbor") },
+    ]);
+    const options = { fields: ["title", "body"], fuzzy: false } as const;
+    expect(index.search("harbor ledger", { ...options, match: "all" })
+      .map(({ documentId, matchedFields }) => ({ documentId, matchedFields })))
+      .toEqual([{ documentId: "cross", matchedFields: ["title", "body"] }]);
+    const any = index.search("harbor ledger", { ...options, match: "any" });
+    expect(any.map(({ documentId }) => documentId).sort()).toEqual(["cross", "partial", "split"]);
+    expect(any.find(({ documentId }) => documentId === "cross")!.score)
+      .toBe(index.search("harbor ledger", { ...options, match: "all" })[0]!.score);
+  });
+
+  it("keeps limits 1/2/5/10/100 prefix-equivalent through crowded equal-score sections", () => {
+    const names = Array.from({ length: 105 }, (_, i) => `doc-${String(i).padStart(3, "0")}`);
+    const index = createOkfSearch([
+      { path: "crowded.md", markdown: concept("type: note",
+        Array.from({ length: 140 }, (_, i) => `# Part ${i}\nev`).join("\n\n")) },
+      ...names.map((name) => ({ path: `${name}.md`, markdown: concept("type: note", "ev") })),
+      { path: "a-degraded.md", markdown: concept("type: note\nstatus: future", "ev") },
+      // Insert the lexical winner after the crowded materialization windows.
+      { path: "a-late.md", markdown: concept("type: note", "ev") },
+    ]);
+    for (const match of ["any", "all"] as const) {
+      const options = { fields: ["body"], match, fuzzy: false } as const;
+      const full = index.search("ev", { ...options, limit: 200 });
+      expect(full.map(({ documentId }) => documentId)).toEqual(["a-late", "crowded", ...names, "a-degraded"]);
+      expect(full.find(({ documentId }) => documentId === "crowded")!.sectionId).toBe("crowded#part-0");
+      expect(new Set(full.map(({ score }) => score)).size).toBe(1);
+      for (const limit of [1, 2, 5, 10, 100]) {
+        const hits = index.search("ev", { ...options, limit });
+        expect(hits).toEqual(full.slice(0, limit));
+        expect(index.search("ev", { ...options, limit, where: { types: ["note"] } })).toEqual(hits);
+      }
+      expect(index.search("ev", { ...options, limit: 10 }))
+        .toEqual(index.search("ev", { ...options, limit: 100 }).slice(0, 10));
+    }
   });
 });

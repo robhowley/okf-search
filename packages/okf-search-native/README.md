@@ -11,11 +11,6 @@ numbers, and snippet.
 npm install okf-search-native
 ```
 
-Requires Node.js `>=22.19.0`. Includes TypeScript declarations and native
-binaries for macOS x64/arm64 and Linux x64 (glibc >= 2.17); Windows x64 is
-experimental. Browsers and Alpine/musl are not supported.
-See the [full platform list](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#requirements-and-tested-platforms).
-
 ## Search a collection
 
 Given a directory of OKF Markdown files at `./knowledge`:
@@ -223,51 +218,75 @@ console.log(index.listTypes());
 console.log(index.listDegradedDocuments());
 ```
 
-## Performance benchmarks
+## Benchmarks
 
-Measured on 13,692 Markdown documents (59.57 MiB of source text), using the public
-`openOkf` and `search` APIs.
+Compared with `okf-minisearch`, `okf-search-native` had higher Recall@10 and
+lower median latency on both BEIR datasets. On the 100,000-document Natural
+Questions subset, median latency was 92% lower and Recall@10 was 10% higher.
 
-### Default search options
+### Datasets
 
-Fuzzy matching is disabled by default; final-term prefix matching remains enabled.
+[Natural Questions (NQ)][beir-nq] uses a 100,000-document Wikipedia subset, not
+the full BEIR corpus. [SciFact][beir-scifact] indexes 5,183 scientific abstracts.
+Both backends searched the same titles and bodies for each dataset.
 
-| Metric | [okf-minisearch][benchmark-minisearch] | [okf-search-native][benchmark-native] |
-| --- | ---: | ---: |
-| Median `openOkf` time | 20.40 s | 1.57 s |
-| Warm query p50 | 10.45 ms | 1.38 ms |
-| Warm query p95 | 86.81 ms | 2.38 ms |
-| Warm query p99 | 95.64 ms | 2.45 ms |
-| Reported index storage¹ | 200.37 MiB | 80.75 MiB |
-| Median post-open RSS | 2,235 MiB | 527 MiB |
+| Setup | Natural Questions | SciFact |
+| :--- | ---: | ---: |
+| Documents | 100,000 | 5,183 |
+| Corpus JSONL | 54.0 MiB | 7.7 MiB |
+| Searchable text (titles + bodies) | 47.6 MiB | 7.4 MiB |
+| Quality evaluation queries | 3,452 | 300 |
 
-### Fuzzy matching enabled
+Changes are relative to MiniSearch and calculated before rounding. Bold marks
+an improvement: higher search quality or lower time, index size, or memory.
+Timings are specific to these workloads.
 
-The same queries and defaults, changing only the search call to:
+### Quality
 
-```ts
-index.search(query, { fuzzy: true });
-```
+| Metric | NQ MiniSearch | NQ Native | NQ change | SciFact MiniSearch | SciFact Native | SciFact change |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recall@1 | 40.9% | 46.1% | **+13%** | 42.6% | 46.9% | **+10%** |
+| Recall@3 | 57.2% | 64.0% | **+12%** | 56.4% | 59.1% | **+5%** |
+| Recall@5 | 62.4% | 69.0% | **+11%** | 60.3% | 64.4% | **+7%** |
+| Recall@10 | 67.6% | 74.5% | **+10%** | 67.4% | 71.4% | **+6%** |
+| nDCG@10 | 0.56 | 0.63 | **+12%** | 0.55 | 0.59 | **+7%** |
+| Hit@10 | 68.9% | 75.6% | **+10%** | 69.0% | 73.7% | **+7%** |
 
-| Metric | [okf-minisearch][benchmark-minisearch] | [okf-search-native][benchmark-native] |
-| --- | ---: | ---: |
-| Warm query p50 | 14.36 ms | 7.96 ms |
-| Warm query p95 | 87.36 ms | 14.12 ms |
-| Warm query p99 | 96.71 ms | 15.00 ms |
+Hit@10 is the percentage of queries with at least one relevant result in the
+first ten hits.
 
-¹ MiniSearch reports serialized JSON bytes; native reports in-memory Tantivy
-index-file bytes. These are different storage representations, not equivalent RAM
-measurements. Native storage can vary with background merges.
+### Latency
 
-[benchmark-minisearch]: https://github.com/robhowley/okf-search/blob/31d5da38d9502a85101c670729ca1a9646ad3a32/packages/okf-minisearch/package.json
-[benchmark-native]: https://github.com/robhowley/okf-search/blob/c187a764b10682919805714faf51d54bf53eb133/packages/okf-search-native/package.json
+| Metric | NQ MiniSearch | NQ Native | NQ change | SciFact MiniSearch | SciFact Native | SciFact change |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Median latency | 458.4 ms | 37.7 ms | **−92%** | 24.7 ms | 16.4 ms | **−33%** |
+| Mean latency | 491.3 ms | 39.4 ms | **−92%** | 27.6 ms | 18.0 ms | **−35%** |
+| p95 latency | 874.4 ms | 64.2 ms | **−93%** | 53.4 ms | 31.9 ms | **−40%** |
+| p99 latency | 1,223.4 ms | 82.1 ms | **−93%** | 74.5 ms | 42.5 ms | **−43%** |
 
-## Reference and development
+### Index stats
+
+| Metric | NQ MiniSearch | NQ Native | NQ change | SciFact MiniSearch | SciFact Native | SciFact change |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Index build time | 37.0 s | 4.7 s | **−87%** | 3.6 s | 0.4 s | **−88%** |
+| Reported index size | 142.2 MiB | 67.1 MiB | **−53%** | 16.6 MiB | 10.3 MiB | **−38%** |
+| Peak process RSS | 3.26 GiB | 0.93 GiB | **−71%** | 0.62 GiB | 0.24 GiB | **−61%** |
+
+[beir-nq]: https://github.com/beir-cellar/beir/blob/ef83d29307061c65d04b035b4f4e7c18bd8374af/README.md?plain=1#L344
+[beir-scifact]: https://github.com/beir-cellar/beir/blob/ef83d29307061c65d04b035b4f4e7c18bd8374af/README.md?plain=1#L358
+
+## Reference
 
 - [API reference](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md): options, return values, errors, and index statistics.
 - [Prepared API](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#advanced-prepared-api): for applications that already produce prepared documents.
 - [Backend differences](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#backend-differences): Tantivy ranking differs from `okf-minisearch`; `autoSuggest` is unsupported.
-- [Development](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/DEVELOPMENT.md): local builds, tests, and release artifacts.
+
+## Requirements
+
+Requires Node.js `>=22.19.0`. Includes TypeScript declarations and native
+binaries for macOS x64/arm64 and Linux x64 (glibc >= 2.17); Windows x64 is
+experimental. Browsers and Alpine/musl are not supported.
+See the [full platform list](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#requirements-and-tested-platforms).
 
 ## License
 
