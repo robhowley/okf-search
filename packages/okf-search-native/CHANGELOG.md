@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/robhowley/okf-search/compare/okf-search-native-v0.7.1...okf-search-native-v0.8.0) (2026-12-06)
+
+
+### Features
+
+* **okf-search-native:** adopt improved retrieval ([#104](https://github.com/robhowley/okf-search/issues/104)) ([d38dbdb](https://github.com/robhowley/okf-search/commit/d38dbdb242c203e8a2165a46aea601c1c4162a9d))
+
 ## [0.7.1](https://github.com/robhowley/okf-search/compare/okf-search-native-v0.7.0...okf-search-native-v0.7.1) (2026-09-18)
 
 
