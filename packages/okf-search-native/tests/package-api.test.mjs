@@ -119,8 +119,12 @@ test("ESM and CommonJS resolve the root and prepared subpath", async () => {
   for (const root of [esmRoot, cjsRoot]) {
     assert.deepEqual(Object.keys(root).sort(), [
       "OkfError",
+      "OkfPersistentError",
       "createOkfSearch",
+      "createPersistentIndex",
       "openOkf",
+      "openPersistentReader",
+      "openPersistentWriter",
       "validateOkfDocument",
     ]);
     assert.equal("default" in root, false);

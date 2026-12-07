@@ -176,6 +176,53 @@ not replace a previous complete cache or poison a healthy handle. See the
 [full persistence contract](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#persistence)
 for locking, reader visibility, and filesystem caveats.
 
+## One writer, independent readers
+
+For a live corpus shared across Node processes, use a persistent index directory
+instead of loading a snapshot into each process. Initialization is explicit and
+empty; opening never scans Markdown or silently rebuilds an index:
+
+```js
+import {
+  createPersistentIndex, openPersistentWriter, openPersistentReader,
+} from "okf-search-native";
+
+const indexPath = "./.cache/live-index";
+const writer = await createPersistentIndex(indexPath); // first initialization
+// On later starts: const writer = await openPersistentWriter(indexPath);
+const readerA = await openPersistentReader(indexPath);
+const readerB = await openPersistentReader(indexPath); // may be another process
+try {
+  const commit = await writer.applyBatch([{
+    type: "upsert",
+    input: { path: "notes/one.md", markdown: "---\ntype: note\n---\nMemory safety.\n" },
+  }]);
+  if (commit.refreshError) console.warn(commit.refreshError);
+  await readerA.refresh();
+  console.log(readerA.search("memory safety"));
+  // readerB remains on its old view until it refreshes independently.
+} finally {
+  await Promise.all([readerA.close(), readerB.close()]);
+  await writer.close();
+}
+```
+
+There is one writer per index across processes, but readers also work with no
+writer running. Search is synchronous and uses the same options as RAM mode.
+Readers pin one complete committed view across search, inventory and logical
+stats until explicit refresh. `lookup(id)` returns its path and exact-source
+`sha256` fingerprint; `listInventory({ limit: 100 })` pages through entries without
+building a corpus-sized JavaScript inventory. Cursors cannot cross refreshes.
+
+A resolved batch is committed, even when it includes `refreshError`; do not
+retry it as an unapplied write. `ERR_OKF_COMMIT_UNCERTAIN` requires reopening and
+reconciling touched documents first. Close drains earlier accepted operations,
+never implicitly commits, and rejects new work. Always close handles explicitly.
+`indexPath` is a filesystem directory, separate from snapshot `cachePath` and
+logical Markdown paths. Existing `openOkf`, `save` and `/prepared` behavior stays
+unchanged. See the [persistent API](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#shared-persistent-index)
+for commit states, lifetime, errors, byte accounting and local-filesystem limits.
+
 ## Check documents and handle failures
 
 Documents with valid OKF metadata are **strict**. Some metadata problems make
@@ -219,6 +266,52 @@ console.log(index.listDegradedDocuments());
 ```
 
 ## Benchmarks
+
+### Reproduce persistent versus snapshot measurements
+
+From a checkout, build the package and run the isolated multiprocess harness:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --filter okf-search-native build
+cd packages/okf-search-native
+node scripts/persistent-benchmark.mjs --documents=5000 --readers=3 --iterations=100 > /tmp/okf-persistent-benchmark.json
+```
+
+The harness creates and removes its own temporary index and snapshot. Its fixed
+`okf-persistent-v1` fixture and exact corpus SHA-256 are recorded in JSON; options,
+Node version and platform are included. Use identical options and builds for
+comparisons. The parent never loads the corpus or native index. Setup, readers
+and incremental updates use separate processes; all reader children remain live
+together for each mode's memory sample. A 10-minute per-child watchdog and
+30-second macOS memory-collection timeout fail stalled runs rather than emit
+partial measurements.
+
+- **Open:** first open in a fresh process, then release/GC/reopen in that same
+  process. "Cold process" does not mean cold filesystem cache: setup populates
+  caches and the harness never drops OS caches. API timers exclude process
+  startup/imports/IPC; separate wall-to-response timers include them.
+- **Query:** 50 identical untimed warm-up queries per child, then a fixed query
+  rotation, with median and p95 latency plus a result-count checksum.
+- **Updates:** a separate child replaces the first 100 documents (or the whole
+  fixture if smaller). Persistent mode times one batch; snapshot mode times
+  ingest plus save. Reader refresh is compared with snapshot release/GC/reopen.
+  Writer open and close are separately labeled.
+- **Storage:** snapshot-file length versus committed persistent segment-file
+  bytes, with the different scopes labeled. Neither measures reader memory.
+- **Memory:** Linux `/proc/PID/smaps_rollup` PSS and private clean+dirty resident
+  bytes; macOS `vmmap -summary` **Physical footprint**, not PSS or RSS. Unsupported
+  collectors fail rather than substitute RSS. Samples follow warm-up and forced
+  JS GC, cover only simultaneous reader children, and exclude parent/setup/update
+  processes. Per-child values and separately labeled totals are reported; macOS
+  footprint totals are not a deduplicated physical-memory measurement.
+
+These measurements expose trade-offs rather than a pass/fail threshold. No
+persistent benchmark results are claimed here; run against the integrated build.
+The older search-quality numbers below use a different workload and include
+single-process RSS, not the concurrent-reader metrics above.
+
+### Native versus MiniSearch
 
 Compared with `okf-minisearch`, `okf-search-native` had higher Recall@10 and
 lower median latency on both BEIR datasets. On the 100,000-document Natural

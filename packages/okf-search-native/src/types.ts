@@ -214,6 +214,68 @@ export interface OkfSearchHit {
   snippet: string;
 }
 
+/** Persistent-only failures, separate from the existing OkfErrorCode union. */
+export type OkfPersistentErrorCode =
+  | "ERR_OKF_COMMIT_UNCERTAIN"
+  | "ERR_OKF_WRITER_UNUSABLE"
+  | "ERR_OKF_HANDLE_CLOSED";
+
+export type OkfPersistentBatchOperation =
+  | { readonly type: "upsert"; readonly input: OkfDocumentInput }
+  | { readonly type: "remove"; readonly documentId: string };
+
+export interface OkfPersistentCommit {
+  /** Decimal opstamp, never rounded through a JavaScript number. */
+  readonly opstamp: string;
+  /** The commit succeeded, but this writer must be closed and reopened. */
+  readonly refreshError?: string;
+}
+
+export interface OkfPersistentWriter {
+  applyBatch(ops: readonly OkfPersistentBatchOperation[]): Promise<OkfPersistentCommit>;
+  /** Fence new submissions and drain accepted work, without an implicit commit. */
+  close(): Promise<void>;
+}
+
+export interface OkfPersistentInventoryEntry {
+  readonly documentId: string;
+  readonly path: string;
+  /** Version 1: sha256:<lowercase hex> of the exact accepted raw UTF-8 source. */
+  readonly fingerprint: string;
+}
+
+export interface OkfPersistentInventoryPage {
+  readonly entries: readonly OkfPersistentInventoryEntry[];
+  /** Valid only for the currently installed reader view. */
+  readonly nextCursor?: string;
+}
+
+export interface OkfPersistentStats {
+  readonly logical: OkfLogicalIndexStats;
+  readonly storage: {
+    readonly kind: "persistent-index-files";
+    /**
+     * Bytes sampled when this view was opened/refreshed, not reader memory.
+     * Includes only still-linked committed segment components and pinned delete
+     * generations in this view's target. Excludes metadata/control/lock files,
+     * staged segments, other generations, and replaced directories. Files
+     * unlinked before the sample count as zero even if still mapped.
+     */
+    readonly sizeInBytes: number;
+  };
+}
+
+export interface OkfPersistentReader {
+  search(text: string, options?: OkfSearchOptions): OkfSearchHit[];
+  /** Install a complete committed view; failure preserves the previous view. */
+  refresh(): Promise<void>;
+  lookup(documentId: string): OkfPersistentInventoryEntry | null;
+  /** Limit must be an integer from 1 to 1000. */
+  listInventory(options: { limit: number; cursor?: string }): OkfPersistentInventoryPage;
+  stats(): OkfPersistentStats;
+  close(): Promise<void>;
+}
+
 export interface OkfSearch {
   indexStats(): OkfIndexStats;
   save(path: string): Promise<void>;

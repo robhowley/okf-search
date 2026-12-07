@@ -164,33 +164,40 @@ function copyNonEmptyDiagnostics(
   return [first, ...rest];
 }
 
-function copyIndexStats(stats: NativeIndexStats): OkfIndexStats {
+export function copyLogicalIndexStats(
+  stats: NativeIndexStats["logical"],
+): OkfLogicalIndexStats {
   const types = Object.freeze(
-    stats.logical.types
+    stats.types
       .map(({ type, documentCount }) =>
         Object.freeze({ type, documentCount }))
       .sort((left, right) => compare(left.type, right.type)),
   );
   const logical: OkfLogicalIndexStats = Object.freeze({
     documents: Object.freeze({
-      total: stats.logical.documents.total,
-      strict: stats.logical.documents.strict,
-      degraded: stats.logical.documents.degraded,
+      total: stats.documents.total,
+      strict: stats.documents.strict,
+      degraded: stats.documents.degraded,
     }),
     types,
     statuses: Object.freeze({
-      draft: stats.logical.statuses.draft,
-      stable: stats.logical.statuses.stable,
-      deprecated: stats.logical.statuses.deprecated,
-      unclassified: stats.logical.statuses.unclassified,
+      draft: stats.statuses.draft,
+      stable: stats.statuses.stable,
+      deprecated: stats.statuses.deprecated,
+      unclassified: stats.statuses.unclassified,
     }),
     trustTiers: Object.freeze({
-      unverified: stats.logical.trustTiers.unverified,
-      machineConfirmed: stats.logical.trustTiers.machineConfirmed,
-      humanReviewed: stats.logical.trustTiers.humanReviewed,
-      unclassified: stats.logical.trustTiers.unclassified,
+      unverified: stats.trustTiers.unverified,
+      machineConfirmed: stats.trustTiers.machineConfirmed,
+      humanReviewed: stats.trustTiers.humanReviewed,
+      unclassified: stats.trustTiers.unclassified,
     }),
   });
+  return logical;
+}
+
+function copyIndexStats(stats: NativeIndexStats): OkfIndexStats {
+  const logical = copyLogicalIndexStats(stats.logical);
   const storage: OkfIndexStorageStats = Object.freeze({
     kind: "in-memory-index-files" as const,
     sizeInBytes: stats.storage.sizeInBytes,
@@ -199,7 +206,7 @@ function copyIndexStats(stats: NativeIndexStats): OkfIndexStats {
   return Object.freeze({ logical, storage });
 }
 
-function copySearchHit(hit: NativeSearchHit): OkfSearchHit {
+export function copySearchHit(hit: NativeSearchHit): OkfSearchHit {
   return {
     documentId: hit.documentId,
     title: hit.title,
