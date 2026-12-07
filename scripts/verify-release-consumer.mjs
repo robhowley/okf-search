@@ -214,7 +214,7 @@ export async function verifyNativeConsumer(dependency, { typescript = null, onCo
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as api from "okf-search-native";
-assert.deepEqual(Object.keys(api).sort(), ["OkfError", "OkfPersistentError", "createOkfSearch", "createPersistentIndex", "openOkf", "openPersistentReader", "openPersistentWriter", "validateOkfDocument"]);
+assert.deepEqual(Object.keys(api).sort(), ["OkfError", "OkfPersistentError", "createOkfSearch", "createPersistentIndex", "openOkf", "openPersistentReader", "openPersistentWriter", "rebuildPersistentIndex", "validateOkfDocument"]);
 await assert.rejects(import("okf-search-native/native.cjs"), (error) => error?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED");
 const raw = { path: "raw.md", markdown: "---\\ntype: note\\n---\\nrelease-raw-needle\\n" };
 assert.deepEqual(api.validateOkfDocument(raw), { isValid: true, isIndexable: true, errors: [] });
@@ -236,7 +236,7 @@ assert.equal(await readFile(source, "utf8"), before);
 `,
       "root.cjs": `const assert = require("node:assert/strict");
 const api = require("okf-search-native");
-assert.deepEqual(Object.keys(api).sort(), ["OkfError", "OkfPersistentError", "createOkfSearch", "createPersistentIndex", "openOkf", "openPersistentReader", "openPersistentWriter", "validateOkfDocument"]);
+assert.deepEqual(Object.keys(api).sort(), ["OkfError", "OkfPersistentError", "createOkfSearch", "createPersistentIndex", "openOkf", "openPersistentReader", "openPersistentWriter", "rebuildPersistentIndex", "validateOkfDocument"]);
 const index = api.createOkfSearch([{ path: "cjs.md", markdown: "---\\ntype: cjs\\n---\\nrelease-cjs-needle\\n" }]);
 assert.equal(index.search("release-cjs-needle").length, 1);
 `,
