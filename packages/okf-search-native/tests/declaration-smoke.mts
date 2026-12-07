@@ -92,6 +92,13 @@ const numericOpstamp: number = persistentCommit.opstamp;
 const invalidPersistentRemove: OkfPersistentBatchOperation = { type: "remove", path: "note.md" };
 void [persistentOperations, persistentPage, losslessOpstamp, refreshWarning, numericOpstamp, invalidPersistentRemove];
 
+// @ts-expect-error The unordered persistent bridge is private.
+import type { PersistentBridge } from "okf-search-native/prepared";
+type NoPreparedPersistentStatics = Assert<Same<
+  Extract<keyof typeof NativeOkfSearch, "openPersistentWriterRaw" | "openPersistentReaderRaw" | "applyPersistentBatchRaw" | "closePersistentWriterRaw" | "refreshPersistentReaderRaw" | "closePersistentReaderRaw" | "searchPersistentRaw" | "lookupPersistentRaw" | "inventoryPersistentRaw" | "statsPersistentRaw">,
+  never
+>>;
+
 type ExactPreparedRemove = Assert<Same<
   NativeOkfSearch["removeDocument"],
   (documentId: string) => boolean

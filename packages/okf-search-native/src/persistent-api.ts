@@ -1,4 +1,4 @@
-import { NativeOkfSearch } from "../native.cjs";
+import { PersistentBridge } from "../native.cjs";
 import type { LogicalIndexStats } from "../native.cjs";
 import { copyLogicalIndexStats, copySearchHit } from "./create-okf-search.js";
 import { nativeMessage, throwNativeError } from "./errors.js";
@@ -116,37 +116,37 @@ export function openPersistentWriter(indexPath: string): Promise<OkfPersistentWr
 }
 
 async function openWriter(indexPath: string, create: boolean): Promise<OkfPersistentWriter> {
-  const handle = await callAsync(indexPath, () => NativeOkfSearch.openPersistentWriterRaw(indexPath, create));
+  const handle = await callAsync(indexPath, () => PersistentBridge.openPersistentWriterRaw(indexPath, create));
   const submissions = new Submissions(indexPath);
   return {
     applyBatch(ops) {
       return submissions.submit(() => snapshotOperations(ops), async (snapshot) =>
-        await callAsync(indexPath, () => NativeOkfSearch.applyPersistentBatchRaw(handle, snapshot)) as OkfPersistentCommit);
+        await callAsync(indexPath, () => PersistentBridge.applyPersistentBatchRaw(handle, snapshot)) as OkfPersistentCommit);
     },
     close() {
-      return submissions.close(() => callAsync(indexPath, () => NativeOkfSearch.closePersistentWriterRaw(handle)));
+      return submissions.close(() => callAsync(indexPath, () => PersistentBridge.closePersistentWriterRaw(handle)));
     },
   };
 }
 
 export async function openPersistentReader(indexPath: string): Promise<OkfPersistentReader> {
-  const handle = await callAsync(indexPath, () => NativeOkfSearch.openPersistentReaderRaw(indexPath));
+  const handle = await callAsync(indexPath, () => PersistentBridge.openPersistentReaderRaw(indexPath));
   const submissions = new Submissions(indexPath);
   return {
     search(text, options) {
       submissions.assertOpen();
       const nativeOptions = sanitizeSearchOptions(options);
       if (!text.trim() || nativeOptions.limit === 0) return [];
-      return call(indexPath, () => NativeOkfSearch.searchPersistentRaw(handle, text.trim(), nativeOptions))
+      return call(indexPath, () => PersistentBridge.searchPersistentRaw(handle, text.trim(), nativeOptions))
         .map(copySearchHit);
     },
     refresh() {
       return submissions.submit(() => undefined, () =>
-        callAsync(indexPath, () => NativeOkfSearch.refreshPersistentReaderRaw(handle)));
+        callAsync(indexPath, () => PersistentBridge.refreshPersistentReaderRaw(handle)));
     },
     lookup(documentId) {
       submissions.assertOpen();
-      return call(indexPath, () => NativeOkfSearch.lookupPersistentRaw(handle, documentId)) as OkfPersistentInventoryEntry | null;
+      return call(indexPath, () => PersistentBridge.lookupPersistentRaw(handle, documentId)) as OkfPersistentInventoryEntry | null;
     },
     listInventory(options) {
       submissions.assertOpen();
@@ -157,11 +157,11 @@ export async function openPersistentReader(indexPath: string): Promise<OkfPersis
       if (cursor !== undefined && typeof cursor !== "string") {
         throw new TypeError("Inventory cursor must be a string");
       }
-      return call(indexPath, () => NativeOkfSearch.inventoryPersistentRaw(handle, limit, cursor)) as OkfPersistentInventoryPage;
+      return call(indexPath, () => PersistentBridge.inventoryPersistentRaw(handle, limit, cursor)) as OkfPersistentInventoryPage;
     },
     stats() {
       submissions.assertOpen();
-      const stats = call(indexPath, () => NativeOkfSearch.statsPersistentRaw(handle)) as {
+      const stats = call(indexPath, () => PersistentBridge.statsPersistentRaw(handle)) as {
         logical: LogicalIndexStats;
         storage: OkfPersistentStats["storage"];
       };
@@ -171,7 +171,7 @@ export async function openPersistentReader(indexPath: string): Promise<OkfPersis
       });
     },
     close() {
-      return submissions.close(() => callAsync(indexPath, () => NativeOkfSearch.closePersistentReaderRaw(handle)));
+      return submissions.close(() => callAsync(indexPath, () => PersistentBridge.closePersistentReaderRaw(handle)));
     },
   };
 }

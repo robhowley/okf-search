@@ -273,7 +273,7 @@ From a checkout, build the package and run the isolated multiprocess harness:
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm --filter okf-search-native build
+PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=1.88.0 pnpm --filter okf-search-native build
 cd packages/okf-search-native
 node scripts/persistent-benchmark.mjs --documents=5000 --readers=3 --iterations=100 > /tmp/okf-persistent-benchmark.json
 ```
@@ -306,10 +306,43 @@ partial measurements.
   processes. Per-child values and separately labeled totals are reported; macOS
   footprint totals are not a deduplicated physical-memory measurement.
 
-These measurements expose trade-offs rather than a pass/fail threshold. No
-persistent benchmark results are claimed here; run against the integrated build.
-The older search-quality numbers below use a different workload and include
-single-process RSS, not the concurrent-reader metrics above.
+### Measured persistent versus snapshot baseline
+
+Persistent readers opened/refreshed faster and had lower measured footprint,
+but searched slower and used more storage in this fixture. These are workload
+trade-offs, not universal thresholds.
+
+Measured at integrated release-build head
+`e33ff6a6387e542c944256aa70773e07433f4bc9` on macOS 26.6.2 (Darwin 25.6.0),
+arm64, Node 24.22.3, pnpm 11.22.0 and Rust/Cargo 1.88.0. The command above used
+5,000 documents, three concurrent readers and 100 measured queries per reader
+(after 50 warm-up queries). Fixture SHA-256:
+`e2f3b20b2c29806e30eb50df37adc431a4d58230bfefe68ab7750c322481f984`.
+The [complete JSON report](benchmarks/persistent-e33ff6a.json) preserves per-reader
+samples, collector labels and timing metadata (SHA-256:
+`cdb5d30ba22b9f4fda2029053f5e05dd035bd2ac111aaf9dcbe19f2edbe329ae`).
+To reproduce this baseline, check out that exact head before building and running.
+
+| Metric | Persistent | Snapshot |
+| :--- | ---: | ---: |
+| First API open, ms | 1.254–2.128 | 33.880–34.718 |
+| Warm reopen, ms | 1.168–1.471 | 32.028–33.130 |
+| Search median, ms | 3.048–3.062 | 2.391–2.438 |
+| Search p95, ms | 3.524–3.559 | 2.624–2.648 |
+| Refresh vs release/GC/reopen, ms | 0.610–1.086 | 32.365–33.191 |
+| Publish 100 replacements, ms | 281.747 | 303.375 |
+| Writer open / close, ms | 1.485 / 105.158 | 32.854 / 0.023 |
+| Storage, bytes | 2,045,883 | 1,447,692 |
+| Per-reader physical footprint, decimal MB | 37.01–37.75 | 71.72–72.46 |
+
+Ranges are per-reader values, not confidence intervals. Publish timings exclude
+writer open/close. First API open was not filesystem-cache cold. Storage compares
+committed segment files with a snapshot file, not equal accounting scopes or
+reader memory. Footprint came from macOS `vmmap -summary` after queries and forced
+JS GC, sampled sequentially while all three readers remained live. It is not
+PSS, private memory, RSS or a deduplicated system total. Linux PSS/private memory
+was not measured in this run. The older search-quality numbers below use a
+different workload and include single-process RSS, not these reader metrics.
 
 ### Native versus MiniSearch
 

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
+import { execFile, fork } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
@@ -32,6 +34,45 @@ async function fixture(t) {
   };
   return { root, indexPath, writer, reader };
 }
+
+test("persistent factories capture relative paths before worker scheduling and later chdir", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "okf-persistent-cwd-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const require = createRequire(import.meta.url);
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL("./fixtures/persistent-cwd-child.cjs", import.meta.url)),
+    require.resolve("okf-search-native"), root,
+  ], { env: { ...process.env, UV_THREADPOOL_SIZE: "1" }, timeout: 30_000 });
+});
+
+test("failed refresh keeps search, inventory, cursors, logical stats and bytes together", async (t) => {
+  const { indexPath, writer, reader } = await fixture(t);
+  await writer.applyBatch([upsert(doc("a.md", "oldneedle")), upsert(doc("b.md", "otherneedle"))]);
+  const handle = await reader();
+  const before = handle.stats();
+  const entry = handle.lookup("a");
+  const page = handle.listInventory({ limit: 1 });
+  assert.equal(typeof page.nextCursor, "string");
+  await writer.applyBatch([upsert(doc("a.md", "newneedle", "type: guide")), upsert(doc("c.md", "addedneedle"))]);
+  const currentPath = join(indexPath, "CURRENT");
+  const current = await readFile(currentPath);
+  try {
+    await writeFile(currentPath, "invalid CURRENT");
+    await assert.rejects(handle.refresh());
+    assert.deepEqual(handle.stats(), before);
+    assert.deepEqual(handle.lookup("a"), entry);
+    assert.equal(handle.lookup("c"), null);
+    assert.equal(handle.search("oldneedle").length, 1);
+    assert.equal(handle.search("newneedle").length, 0);
+    assert.equal(handle.listInventory({ limit: 1, cursor: page.nextCursor }).entries.length, 1);
+  } finally {
+    await writeFile(currentPath, current);
+  }
+  await handle.refresh();
+  assert.equal(handle.search("newneedle").length, 1);
+  assert.equal(handle.stats().logical.documents.total, 3);
+  assert.throws(() => handle.listInventory({ limit: 1, cursor: page.nextCursor }));
+});
 
 test("persistent constructors are exported by ESM and CommonJS, not required on prepared", async (t) => {
   const require = createRequire(import.meta.url);

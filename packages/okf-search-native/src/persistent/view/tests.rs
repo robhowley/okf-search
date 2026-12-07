@@ -135,6 +135,41 @@ fn paging_resumes_deep_postings_without_gaps_or_duplicate_markers() {
 }
 
 #[test]
+fn live_marker_walk_stops_resumes_at_exact_cursor_and_propagates_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let writer =
+        PersistentWriter::create(root.path(), vec![input("a", "a"), input("b", "b")]).unwrap();
+    let view = writer.view();
+    let mut addresses = Vec::new();
+    view.visit_live_markers(None, |address| {
+        addresses.push(address);
+        Ok(ControlFlow::Continue(()))
+    })
+    .unwrap();
+    assert_eq!(addresses.len(), 2);
+    let (_, cursor) = view.inventory_page(1, None).unwrap();
+    let start = view.decode_cursor(cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(start, addresses[1]);
+    let mut visited = Vec::new();
+    view.visit_live_markers(None, |address| {
+        visited.push(address);
+        Ok(ControlFlow::Break(()))
+    })
+    .unwrap();
+    assert_eq!(visited, addresses[..1]);
+    visited.clear();
+    let result = view.visit_live_markers(Some(start), |address| {
+        visited.push(address);
+        Err(PersistentError::Invalid("visitor failed".into()))
+    });
+    assert!(
+        matches!(result, Err(PersistentError::Invalid(message)) if message == "visitor failed")
+    );
+    assert_eq!(visited, addresses[1..]);
+    writer.close().unwrap();
+}
+
+#[test]
 fn cursors_reject_foreign_refreshed_malformed_and_invalid_limits() {
     let root = tempfile::tempdir().unwrap();
     let writer =

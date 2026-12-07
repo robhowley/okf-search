@@ -1,5 +1,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
+use std::ops::ControlFlow;
 use tantivy::DocSet;
 use tantivy::collector::TopDocs;
 use tantivy::index::{SegmentComponent, SegmentId};
@@ -154,6 +155,23 @@ impl PersistentView {
         }
         let start = cursor.map(|value| self.decode_cursor(value)).transpose()?;
         let mut entries = Vec::new();
+        let mut next = None;
+        self.visit_live_markers(start, |address| {
+            if entries.len() == limit {
+                next = Some(self.encode_cursor(address));
+                return Ok(ControlFlow::Break(()));
+            }
+            entries.push(self.read_inventory(address)?);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok((entries, next))
+    }
+
+    fn visit_live_markers(
+        &self,
+        start: Option<DocAddress>,
+        mut visit: impl FnMut(DocAddress) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let term = Term::from_field_u64(self.fields.marker, 1);
         for (ordinal, segment) in self.searcher.segment_readers().iter().enumerate() {
             let ordinal = ordinal as u32;
@@ -170,17 +188,13 @@ impl PersistentView {
                 _ => postings.doc(),
             };
             while doc != tantivy::TERMINATED {
-                if !segment.is_deleted(doc) {
-                    let address = DocAddress::new(ordinal, doc);
-                    if entries.len() == limit {
-                        return Ok((entries, Some(self.encode_cursor(address))));
-                    }
-                    entries.push(self.read_inventory(address)?);
+                if !segment.is_deleted(doc) && visit(DocAddress::new(ordinal, doc))?.is_break() {
+                    return Ok(());
                 }
                 doc = postings.advance();
             }
         }
-        Ok((entries, None))
+        Ok(())
     }
 
     fn encode_cursor(&self, address: DocAddress) -> String {
@@ -315,23 +329,10 @@ impl PersistentView {
         &self,
         mut visit: impl FnMut(InventoryEntry) -> Result<()>,
     ) -> Result<()> {
-        let term = Term::from_field_u64(self.fields.marker, 1);
-        for (ordinal, segment) in self.searcher.segment_readers().iter().enumerate() {
-            let inverted = segment.inverted_index(self.fields.marker)?;
-            let Some(mut postings) = inverted.read_postings(&term, IndexRecordOption::Basic)?
-            else {
-                continue;
-            };
-            let mut doc = postings.doc();
-            while doc != tantivy::TERMINATED {
-                let address = DocAddress::new(ordinal as u32, doc);
-                if !segment.is_deleted(doc) {
-                    visit(self.read_inventory(address)?)?;
-                }
-                doc = postings.advance();
-            }
-        }
-        Ok(())
+        self.visit_live_markers(None, |address| {
+            visit(self.read_inventory(address)?)?;
+            Ok(ControlFlow::Continue(()))
+        })
     }
 
     /// Live marker scan is on-demand, never part of open or refresh.

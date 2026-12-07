@@ -701,3 +701,4 @@ if (!nativeBinding) {
 
 module.exports = nativeBinding
 module.exports.NativeOkfSearch = nativeBinding.NativeOkfSearch
+module.exports.PersistentBridge = nativeBinding.PersistentBridge

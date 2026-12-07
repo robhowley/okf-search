@@ -1,6 +1,6 @@
 //! Raw-source persistent handles. Blocking opens, preparation, writes, refreshes,
 //! and cleanup run on workers. The root facade orders submissions per handle.
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use napi::bindgen_prelude::{
@@ -16,7 +16,10 @@ use crate::persistent::{
     PersistentView, PersistentWriter, WriteDocument,
 };
 use crate::preparation::PreparationError;
-use crate::{LogicalIndexStats, NativeOkfSearch, SearchHit, preparation, raw_api};
+use crate::{LogicalIndexStats, SearchHit, preparation, raw_api};
+
+#[napi]
+pub struct PersistentBridge;
 
 pub struct WriterHandle {
     path: String,
@@ -39,21 +42,29 @@ struct InstalledView {
 
 pub struct ReaderHandle {
     path: String,
-    reader: Mutex<Option<PersistentReader>>,
+    root: Mutex<Option<PathBuf>>,
     installed: RwLock<Option<Arc<InstalledView>>>,
 }
 
 impl Drop for ReaderHandle {
     fn drop(&mut self) {
-        let reader = self.reader.get_mut().take();
         let view = self.installed.get_mut().take();
-        if reader.is_some() || view.is_some() {
-            std::thread::spawn(move || drop((reader, view)));
+        if view.is_some() {
+            std::thread::spawn(move || drop(view));
         }
     }
 }
 
 impl ReaderHandle {
+    fn install(&self, reader: PersistentReader) -> std::result::Result<(), PreparationError> {
+        let view = installed(reader, &self.path)?;
+        // Fallible sampling finishes before the only installed view is replaced.
+        // Both rejected candidates and replaced views drop on this worker.
+        let old = self.installed.write().replace(view);
+        drop(old);
+        Ok(())
+    }
+
     fn view(&self, env: &Env) -> Result<Arc<InstalledView>> {
         self.installed
             .read()
@@ -80,7 +91,7 @@ fn project_error(error: PersistentError, path: &str, writing: bool) -> Preparati
 }
 
 fn installed(
-    reader: &PersistentReader,
+    reader: PersistentReader,
     path: &str,
 ) -> std::result::Result<Arc<InstalledView>, PreparationError> {
     let view = reader.view();
@@ -133,8 +144,15 @@ fn prepare_operations(
 }
 
 enum Action {
-    OpenWriter { path: String, create: bool },
-    OpenReader(String),
+    OpenWriter {
+        path: String,
+        root: PathBuf,
+        create: bool,
+    },
+    OpenReader {
+        path: String,
+        root: PathBuf,
+    },
     Apply(Arc<WriterHandle>, Vec<RawOperation>),
     CloseWriter(Arc<WriterHandle>),
     Refresh(Arc<ReaderHandle>),
@@ -175,11 +193,11 @@ impl Task for PersistentTask {
     fn compute(&mut self) -> Result<Self::Output> {
         Ok(
             (|| match self.action.take().expect("persistent task runs once") {
-                Action::OpenWriter { path, create } => {
+                Action::OpenWriter { path, root, create } => {
                     let writer = if create {
-                        PersistentWriter::create(Path::new(&path), vec![])
+                        PersistentWriter::create(&root, vec![])
                     } else {
-                        PersistentWriter::open(Path::new(&path))
+                        PersistentWriter::open(&root)
                     }
                     .map_err(|e| project_error(e, &path, true))?;
                     Ok(TaskOutput::Writer(Arc::new(WriterHandle {
@@ -187,13 +205,13 @@ impl Task for PersistentTask {
                         writer: Mutex::new(Some(writer)),
                     })))
                 }
-                Action::OpenReader(path) => {
-                    let reader = PersistentReader::open(Path::new(&path))
+                Action::OpenReader { path, root } => {
+                    let reader = PersistentReader::open(&root)
                         .map_err(|e| project_error(e, &path, false))?;
-                    let view = installed(&reader, &path)?;
+                    let view = installed(reader, &path)?;
                     Ok(TaskOutput::Reader(Arc::new(ReaderHandle {
                         path,
-                        reader: Mutex::new(Some(reader)),
+                        root: Mutex::new(Some(root)),
                         installed: RwLock::new(Some(view)),
                     })))
                 }
@@ -223,22 +241,18 @@ impl Task for PersistentTask {
                     Ok(TaskOutput::Done)
                 }
                 Action::Refresh(handle) => {
-                    let mut guard = handle.reader.lock();
-                    let reader = guard.as_mut().ok_or_else(|| closed(&handle.path))?;
-                    reader
-                        .refresh()
+                    let guard = handle.root.lock();
+                    let root = guard.as_ref().ok_or_else(|| closed(&handle.path))?;
+                    let candidate = PersistentReader::open(root)
                         .map_err(|e| project_error(e, &handle.path, false))?;
-                    let view = installed(reader, &handle.path)?;
-                    // Only this short Arc swap shares a lock with synchronous reads.
-                    // Fallible work and old-view destruction happen off the JS thread.
-                    let old = handle.installed.write().replace(view);
-                    drop(old);
+                    handle.install(candidate)?;
                     Ok(TaskOutput::Done)
                 }
                 Action::CloseReader(handle) => {
-                    let reader = handle.reader.lock().take();
+                    let mut root = handle.root.lock();
+                    root.take();
                     let view = handle.installed.write().take();
-                    drop((reader, view));
+                    drop(view);
                     Ok(TaskOutput::Done)
                 }
             })(),
@@ -274,7 +288,7 @@ fn inventory(env: &Env, entry: InventoryEntry) -> Result<Object<'static>> {
 }
 
 #[napi]
-impl NativeOkfSearch {
+impl PersistentBridge {
     #[napi(
         js_name = "openPersistentWriterRaw",
         ts_return_type = "Promise<unknown>"
@@ -286,7 +300,13 @@ impl NativeOkfSearch {
     ) -> Result<AsyncTask<PersistentTask>> {
         let path = crate::persistence::path(&path, "indexPath")
             .map_err(|e| raw_api::preparation_error(&env, e))?;
-        Ok(PersistentTask::new(Action::OpenWriter { path, create }))
+        let root = std::path::absolute(&path)
+            .map_err(|e| raw_api::preparation_error(&env, project_error(e.into(), &path, true)))?;
+        Ok(PersistentTask::new(Action::OpenWriter {
+            path,
+            root,
+            create,
+        }))
     }
 
     #[napi(
@@ -299,7 +319,9 @@ impl NativeOkfSearch {
     ) -> Result<AsyncTask<PersistentTask>> {
         let path = crate::persistence::path(&path, "indexPath")
             .map_err(|e| raw_api::preparation_error(&env, e))?;
-        Ok(PersistentTask::new(Action::OpenReader(path)))
+        let root = std::path::absolute(&path)
+            .map_err(|e| raw_api::preparation_error(&env, project_error(e.into(), &path, false)))?;
+        Ok(PersistentTask::new(Action::OpenReader { path, root }))
     }
 
     #[napi(
@@ -445,5 +467,94 @@ impl NativeOkfSearch {
         stats.set("logical", logical)?;
         stats.set("storage", storage)?;
         Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn document(id: &str) -> WriteDocument {
+        let identity = preparation::normalize_identity(&format!("{id}.md")).unwrap();
+        let entry =
+            preparation::prepare_normalized(identity, &format!("---\ntype: note\n---\n{id}"))
+                .unwrap();
+        WriteDocument {
+            document: entry.into_document().unwrap(),
+            fingerprint: format!("fixture:{id}"),
+        }
+    }
+
+    #[test]
+    fn failed_sampling_releases_candidate_and_preserves_every_served_projection() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer =
+            PersistentWriter::create(root.path(), vec![document("old"), document("other")])
+                .unwrap();
+        let handle = ReaderHandle {
+            path: root.path().to_str().unwrap().into(),
+            root: Mutex::new(Some(root.path().to_owned())),
+            installed: RwLock::new(Some(
+                installed(PersistentReader::open(root.path()).unwrap(), "<test>").unwrap(),
+            )),
+        };
+        let before = handle.installed.read().clone().unwrap();
+        let logical = before.view.logical_stats().unwrap();
+        let entry = before.view.lookup("old").unwrap().unwrap();
+        let (_, cursor) = before.view.inventory_page(1, None).unwrap();
+        let cursor = cursor.unwrap();
+
+        writer
+            .apply_batch(vec![BatchOperation::Upsert(Box::new(document("new")))])
+            .unwrap();
+        let candidate = PersistentReader::open(root.path()).unwrap();
+        let candidate_view = candidate.view();
+        let rejected = Arc::downgrade(&candidate_view);
+        let target = root.path().join(&candidate_view.directory);
+        let component = fs::read_dir(target)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "idx"))
+            .unwrap();
+        let saved = component.with_extension("saved");
+        fs::rename(&component, &saved).unwrap();
+        fs::create_dir(&component).unwrap();
+        drop(candidate_view);
+        let error = handle.install(candidate).unwrap_err();
+        assert_eq!(error.code, "ERR_OKF_CACHE_INVALID");
+        assert!(
+            rejected.upgrade().is_none(),
+            "rejected view and its lease must be released"
+        );
+        let after = handle.installed.read().clone().unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(after.bytes, before.bytes);
+        assert_eq!(
+            format!("{:?}", after.view.logical_stats().unwrap()),
+            format!("{logical:?}")
+        );
+        assert_eq!(
+            after.view.lookup("old").unwrap().unwrap().fingerprint,
+            entry.fingerprint
+        );
+        assert!(after.view.lookup("new").unwrap().is_none());
+        assert_eq!(after.view.search("old", None).unwrap().len(), 1);
+        assert_eq!(after.view.search("new", None).unwrap().len(), 0);
+        assert_eq!(
+            after.view.inventory_page(1, Some(&cursor)).unwrap().0.len(),
+            1
+        );
+
+        fs::remove_dir(&component).unwrap();
+        fs::rename(saved, component).unwrap();
+        handle
+            .install(PersistentReader::open(root.path()).unwrap())
+            .unwrap();
+        let after = handle.installed.read().clone().unwrap();
+        assert!(after.view.lookup("new").unwrap().is_some());
+        assert_eq!(after.view.logical_stats().unwrap().documents.total, 3.0);
+        assert!(after.view.inventory_page(1, Some(&cursor)).is_err());
+        writer.close().unwrap();
     }
 }
