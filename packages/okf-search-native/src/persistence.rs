@@ -362,7 +362,8 @@ thread_local! {
     pub(super) static PUBLICATION_FAILURE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn load(path: &str) -> Result<Option<Engine>> {
+/// Open first, then check the descriptor, without blocking on Unix FIFOs.
+pub(super) fn open_regular(path: &std::path::Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -372,7 +373,18 @@ pub(super) fn load(path: &str) -> Result<Option<Engine>> {
         // FIFO. This flag has no effect on reads of ordinary cache files.
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let mut file = match options.open(path) {
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(super) fn load(path: &str) -> Result<Option<Engine>> {
+    let mut file = match open_regular(std::path::Path::new(path)) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return match fs::symlink_metadata(path) {
@@ -382,13 +394,6 @@ pub(super) fn load(path: &str) -> Result<Option<Engine>> {
         }
         Err(e) => return Err(error("ERR_OKF_READ", path, e)),
     };
-    if !file
-        .metadata()
-        .map_err(|e| error("ERR_OKF_READ", path, e))?
-        .is_file()
-    {
-        return Err(error("ERR_OKF_READ", path, "cache is not a regular file"));
-    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|e| error("ERR_OKF_READ", path, e))?;

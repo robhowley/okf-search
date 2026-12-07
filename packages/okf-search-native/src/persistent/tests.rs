@@ -242,15 +242,20 @@ fn ownership_queries_are_exact_and_fingerprint_is_separate_from_prepared_project
 }
 
 #[test]
-fn staging_failure_rolls_back_and_does_not_leak_into_a_later_batch_or_close() {
+fn staging_failure_invalidates_without_publishing_and_reopen_can_accept_a_later_batch() {
     let temp = tempfile::tempdir().unwrap();
     let mut writer = PersistentWriter::create(temp.path(), vec![input("a", "original")]).unwrap();
     writer.fault = Some(Fault::StageAfter(1));
-    assert!(
-        writer
-            .apply_batch(vec![upsert("a", "rejected"), upsert("b", "rejected")])
-            .is_err()
-    );
+    assert!(matches!(
+        writer.apply_batch(vec![upsert("a", "rejected"), upsert("b", "rejected")]),
+        Err(PersistentError::Unusable(_))
+    ));
+    assert!(matches!(
+        writer.apply_batch(vec![upsert("c", "accepted")]),
+        Err(PersistentError::Unusable(_))
+    ));
+    writer.close().unwrap();
+    let mut writer = PersistentWriter::open(temp.path()).unwrap();
     writer.apply_batch(vec![upsert("c", "accepted")]).unwrap();
     writer.close().unwrap();
     let reader = PersistentReader::open(temp.path()).unwrap();
@@ -329,7 +334,7 @@ fn confirmed_commit_survives_refresh_fault_and_failed_reader_refresh_keeps_old_v
 }
 
 #[test]
-fn bounded_inventory_cursors_and_logical_stats_follow_the_same_view() {
+fn streaming_inventory_and_logical_stats_follow_the_same_view() {
     let temp = tempfile::tempdir().unwrap();
     let mut writer = PersistentWriter::create(
         temp.path(),
@@ -337,31 +342,24 @@ fn bounded_inventory_cursors_and_logical_stats_follow_the_same_view() {
     )
     .unwrap();
     let old = writer.view();
-    let first = old.inventory_page(1, None).unwrap();
-    let mut seen = vec![first.entries[0].document_id.clone()];
-    let mut cursor = first.next;
-    while let Some(after) = cursor {
-        let page = old.inventory_page(1, Some(after)).unwrap();
-        seen.extend(page.entries.into_iter().map(|entry| entry.document_id));
-        cursor = page.next;
-    }
-    seen.sort();
-    assert_eq!(seen, ["a", "b", "c"]);
+    let collect = |view: &PersistentView| {
+        let mut seen = Vec::new();
+        view.visit_inventory(|entry| {
+            seen.push(entry.document_id);
+            Ok(())
+        })
+        .unwrap();
+        seen.sort();
+        seen
+    };
+    assert_eq!(collect(&old), ["a", "b", "c"]);
     writer
         .apply_batch(vec![BatchOperation::Remove("b".into())])
         .unwrap();
-    assert!(writer.view().inventory_page(1, first.next).is_err());
+    assert_eq!(collect(&writer.view()), ["a", "c"]);
+    assert_eq!(collect(&old), ["a", "b", "c"]);
     assert_eq!(old.logical_stats().unwrap().documents.total, 3.0);
     assert_eq!(writer.view().logical_stats().unwrap().documents.total, 2.0);
-    assert_eq!(
-        writer
-            .view()
-            .inventory_page(10, None)
-            .unwrap()
-            .entries
-            .len(),
-        2
-    );
 }
 
 #[test]
@@ -470,6 +468,22 @@ fn signal(path: &Path, name: &str) {
     fs::write(path.join(name), b"ready").unwrap();
 }
 
+/// Pauses on one side of the real MmapDirectory meta.json atomic replacement.
+#[derive(Debug)]
+pub(super) struct PublicationGate {
+    path: PathBuf,
+    after: bool,
+}
+
+impl PublicationGate {
+    pub(super) fn pause(&self, after: bool) {
+        if self.after == after {
+            signal(&self.path, "crash-ready");
+            wait_for(&self.path.join("publication-release"));
+        }
+    }
+}
+
 #[test]
 fn independent_reader_opens_with_live_and_absent_writer_and_refreshes_atomically() {
     let temp = tempfile::tempdir().unwrap();
@@ -515,7 +529,13 @@ fn independent_reader_opens_with_live_and_absent_writer_and_refreshes_atomically
 
 #[test]
 fn interrupted_staging_prepared_commit_and_commit_reacquire_writer_without_partial_batches() {
-    for mode in ["staging", "prepared", "commit-race", "committed"] {
+    for mode in [
+        "staging",
+        "prepared",
+        "publication-before",
+        "publication-after",
+        "committed",
+    ] {
         let temp = tempfile::tempdir().unwrap();
         PersistentWriter::create(
             temp.path(),
@@ -542,14 +562,183 @@ fn interrupted_staging_prepared_commit_and_commit_reacquire_writer_without_parti
             assert!(view.lookup("b").unwrap().is_none());
             assert!(view.lookup("c").unwrap().is_some());
         }
-        if matches!(mode, "staging" | "prepared") {
+        assert_eq!(view.section_count(), 2);
+        assert_eq!(view.logical_stats().unwrap().documents.total, 2.0);
+        assert_eq!(
+            ids(&view, if original { "original" } else { "replacement" }),
+            if original {
+                vec!["a".to_owned(), "b".to_owned()]
+            } else {
+                vec!["a".to_owned(), "c".to_owned()]
+            }
+        );
+        if matches!(mode, "staging" | "prepared" | "publication-before") {
             assert!(original);
         }
-        if mode == "committed" {
+        if matches!(mode, "committed" | "publication-after") {
             assert!(!original);
         }
         writer.apply_batch(vec![upsert("d", "recovery")]).unwrap();
         assert!(writer.view().lookup("d").unwrap().is_some());
+    }
+}
+
+#[test]
+fn relative_roots_stay_on_the_original_corpus_after_cwd_changes() {
+    for mode in ["relative-create", "relative-open"] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut process = child(temp.path(), mode);
+        wait_for(&temp.path().join("finished"));
+        assert!(process.0.wait().unwrap().success());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn nonregular_live_metadata_is_rejected_without_blocking() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in ["CURRENT", "FORMAT", "LEASE"] {
+        for fifo in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            PersistentWriter::create(temp.path(), vec![])
+                .unwrap()
+                .close()
+                .unwrap();
+            let target = if name == "CURRENT" {
+                temp.path().join(name)
+            } else {
+                let directory = root::read_current(temp.path()).unwrap().unwrap();
+                root::index_path(temp.path(), &directory).join(name)
+            };
+            fs::remove_file(&target).unwrap();
+            if fifo {
+                let target = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
+                // SAFETY: target is a valid, NUL-terminated pathname.
+                assert_eq!(unsafe { libc::mkfifo(target.as_ptr(), 0o600) }, 0);
+            } else {
+                fs::create_dir(&target).unwrap();
+            }
+            let mut process = child(temp.path(), "metadata-reject");
+            wait_for(&temp.path().join("finished"));
+            assert!(process.0.wait().unwrap().success());
+        }
+    }
+}
+
+#[test]
+fn original_merge_publication_retains_writer_ownership_through_disposal() {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+
+    for mode in ["close", "stage", "uncertain", "drop", "join-error"] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut writer =
+            PersistentWriter::create(temp.path(), vec![input("a", "original")]).unwrap();
+        writer
+            .writer
+            .as_mut()
+            .unwrap()
+            .set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        writer.apply_batch(vec![upsert("b", "original")]).unwrap();
+        let pinned = writer.view();
+        let release = Arc::clone(&writer.release);
+        let index = writer.writer.as_ref().unwrap().index();
+        let segments = index.searchable_segment_ids().unwrap();
+        assert_eq!(segments.len(), 2);
+        *writer.gate.lock().unwrap() = Some(PublicationGate {
+            path: temp.path().to_owned(),
+            after: false,
+        });
+        let merge = writer.writer.as_mut().unwrap().merge(&segments);
+        wait_for(&temp.path().join("crash-ready"));
+        // The real committed merge has passed Tantivy's liveness check and is
+        // stopped immediately before publishing meta.json.
+        if mode == "join-error" {
+            writer.fail_write.store(true, Ordering::SeqCst);
+            writer.stage(&[upsert("uncommitted", "discarded")]).unwrap();
+        }
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut handle = Some(std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = match mode {
+                "close" | "join-error" => writer.close(),
+                "stage" => {
+                    writer.fault = Some(Fault::StageAfter(1));
+                    let result = writer.apply_batch(vec![upsert("a", "discarded")]);
+                    assert!(matches!(result, Err(PersistentError::Unusable(_))));
+                    assert!(matches!(
+                        writer.apply_batch(vec![]),
+                        Err(PersistentError::Unusable(_))
+                    ));
+                    writer.close()
+                }
+                "uncertain" => {
+                    writer.fault = Some(Fault::CommitBefore);
+                    assert!(matches!(
+                        writer.apply_batch(vec![upsert("a", "discarded")]),
+                        Err(PersistentError::Uncertain(_))
+                    ));
+                    assert!(matches!(
+                        writer.apply_batch(vec![]),
+                        Err(PersistentError::Unusable(_))
+                    ));
+                    writer.close()
+                }
+                "drop" => {
+                    drop(writer);
+                    Ok(())
+                }
+                _ => unreachable!(),
+            };
+            done_tx.send(result).unwrap();
+        }));
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        if mode == "join-error" {
+            // A genuine indexing-worker error returns before the merge wait.
+            assert!(
+                done_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap()
+                    .is_err()
+            );
+            handle.take().unwrap().join().unwrap();
+        } else {
+            assert!(done_rx.try_recv().is_err());
+        }
+        assert!(matches!(
+            PersistentWriter::open(temp.path()),
+            Err(PersistentError::WriterBusy)
+        ));
+        assert_eq!(pinned.section_count(), 2);
+        signal(temp.path(), "publication-release");
+        merge.wait().unwrap();
+        if mode != "join-error" {
+            done_rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap()
+                .unwrap();
+            handle.take().unwrap().join().unwrap();
+        }
+        release.wait();
+        // Pinned read views remain alive and must not retain writer ownership.
+        let mut reopened = PersistentWriter::open(temp.path()).unwrap();
+        assert_eq!(
+            fingerprint(&reopened.view(), "a").as_deref(),
+            Some("fixture-v1:original")
+        );
+        assert!(reopened.view().lookup("uncommitted").unwrap().is_none());
+        reopened.apply_batch(vec![upsert("c", "later")]).unwrap();
+        reopened.close().unwrap();
+        assert!(
+            PersistentReader::open(temp.path())
+                .unwrap()
+                .view()
+                .lookup("c")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(pinned.section_count(), 2);
     }
 }
 
@@ -562,6 +751,63 @@ fn process_child() {
     let path = PathBuf::from(path);
     let mode = std::env::var("OKF_PERSISTENT_CHILD_MODE").unwrap();
     match mode.as_str() {
+        "metadata-reject" => {
+            assert!(PersistentReader::open(&path).is_err());
+            assert!(PersistentWriter::open(&path).is_err());
+            signal(&path, "finished");
+        }
+        "relative-create" | "relative-open" => {
+            let a = path.join("a");
+            let b = path.join("b");
+            fs::create_dir_all(&a).unwrap();
+            fs::create_dir_all(&b).unwrap();
+            PersistentWriter::create(&b.join("corpus"), vec![input("b", "other")])
+                .unwrap()
+                .close()
+                .unwrap();
+            std::env::set_current_dir(&a).unwrap();
+            if mode == "relative-open" {
+                PersistentWriter::create(Path::new("corpus"), vec![input("a", "original")])
+                    .unwrap()
+                    .close()
+                    .unwrap();
+            }
+            let mut writer = if mode == "relative-create" {
+                PersistentWriter::create(Path::new("corpus"), vec![input("a", "original")]).unwrap()
+            } else {
+                PersistentWriter::open(Path::new("corpus")).unwrap()
+            };
+            let mut reader = PersistentReader::open(Path::new("corpus")).unwrap();
+            std::env::set_current_dir(&b).unwrap();
+            writer
+                .apply_batch(vec![upsert("a", "replacement")])
+                .unwrap();
+            reader.refresh().unwrap();
+            assert_eq!(
+                fingerprint(&reader.view(), "a").as_deref(),
+                Some("fixture-v1:replacement")
+            );
+            assert!(reader.view().lookup("b").unwrap().is_none());
+            writer.apply_batch(vec![upsert("c", "later")]).unwrap();
+            writer.close().unwrap();
+            assert!(
+                PersistentReader::open(&a.join("corpus"))
+                    .unwrap()
+                    .view()
+                    .lookup("c")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                PersistentReader::open(&b.join("corpus"))
+                    .unwrap()
+                    .view()
+                    .lookup("c")
+                    .unwrap()
+                    .is_none()
+            );
+            signal(&path, "finished");
+        }
         "reader" => {
             let mut reader = PersistentReader::open(&path).unwrap();
             let pinned = reader.view();
@@ -624,9 +870,18 @@ fn process_child() {
                     writer.writer.as_mut().unwrap().commit().unwrap();
                     signal(&path, "crash-ready");
                 }
-                "commit-race" => {
-                    signal(&path, "crash-ready");
+                "publication-before" | "publication-after" => {
+                    writer
+                        .writer
+                        .as_mut()
+                        .unwrap()
+                        .set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+                    *writer.gate.lock().unwrap() = Some(PublicationGate {
+                        path: path.clone(),
+                        after: mode == "publication-after",
+                    });
                     writer.writer.as_mut().unwrap().commit().unwrap();
+                    panic!("publication gate must block until killed");
                 }
                 "staging" => signal(&path, "crash-ready"),
                 _ => panic!("unknown process mode"),

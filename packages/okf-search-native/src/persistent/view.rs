@@ -1,8 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tantivy::collector::TopDocs;
-
-static NEXT_VIEW: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct InventoryEntry {
@@ -34,25 +31,12 @@ impl From<&WriteDocument> for InventoryEntry {
     }
 }
 
-/// Cursor is valid only for this exact installed view, never across refresh.
-#[derive(Clone, Copy)]
-pub(crate) struct InventoryCursor {
-    view: u64,
-    after: DocAddress,
-}
-
-pub(crate) struct InventoryPage {
-    pub(crate) entries: Vec<InventoryEntry>,
-    pub(crate) next: Option<InventoryCursor>,
-}
-
 pub(crate) struct PersistentView {
     searcher: tantivy::Searcher,
     _reader: IndexReader,
     pub(super) index: Index,
     pub(super) fields: PersistentFields,
     pub(crate) directory: String,
-    identity: u64,
     // Must drop after the searcher, reader and index. Every Arc clone pins this.
     _lease: File,
 }
@@ -64,8 +48,9 @@ pub(crate) struct PersistentReader {
 
 impl PersistentReader {
     pub(crate) fn open(root_path: &Path) -> Result<Self> {
-        let (name, path, lease) = root::open_leased(root_path)?;
-        Self::from_target(root_path, name, &path, lease)
+        let root_path = std::path::absolute(root_path)?;
+        let (name, path, lease) = root::open_leased(&root_path)?;
+        Self::from_target(&root_path, name, &path, lease)
     }
 
     pub(super) fn from_target(
@@ -88,7 +73,6 @@ impl PersistentReader {
                 index,
                 fields,
                 directory: name,
-                identity: NEXT_VIEW.fetch_add(1, Ordering::Relaxed),
                 _lease: lease,
             }),
         })
@@ -188,16 +172,13 @@ impl PersistentView {
         Ok(entry)
     }
 
-    fn visit_markers(
+    /// Streams live inventory without retaining a corpus-sized table.
+    pub(crate) fn visit_inventory(
         &self,
-        after: Option<DocAddress>,
-        mut visit: impl FnMut(DocAddress) -> Result<bool>,
+        mut visit: impl FnMut(InventoryEntry) -> Result<()>,
     ) -> Result<()> {
         let term = Term::from_field_u64(self.fields.marker, 1);
         for (ordinal, segment) in self.searcher.segment_readers().iter().enumerate() {
-            if after.is_some_and(|address| ordinal < address.segment_ord as usize) {
-                continue;
-            }
             let inverted = segment.inverted_index(self.fields.marker)?;
             let Some(mut postings) = inverted.read_postings(&term, IndexRecordOption::Basic)?
             else {
@@ -206,57 +187,13 @@ impl PersistentView {
             let mut doc = postings.doc();
             while doc != tantivy::TERMINATED {
                 let address = DocAddress::new(ordinal as u32, doc);
-                if after.is_none_or(|after| address > after)
-                    && !segment.is_deleted(doc)
-                    && !visit(address)?
-                {
-                    return Ok(());
+                if !segment.is_deleted(doc) {
+                    visit(self.read_inventory(address)?)?;
                 }
                 doc = postings.advance();
             }
         }
         Ok(())
-    }
-
-    /// Bounded materialization: never collect the entire inventory to page it.
-    pub(crate) fn inventory_page(
-        &self,
-        limit: usize,
-        cursor: Option<InventoryCursor>,
-    ) -> Result<InventoryPage> {
-        if limit == 0 {
-            return Err(PersistentError::Invalid(
-                "inventory page limit must be positive".into(),
-            ));
-        }
-        if cursor.is_some_and(|cursor| cursor.view != self.identity) {
-            return Err(PersistentError::Invalid(
-                "inventory cursor belongs to another view".into(),
-            ));
-        }
-        let mut entries = Vec::new();
-        let mut last = None;
-        let mut more = false;
-        self.visit_markers(cursor.map(|cursor| cursor.after), |address| {
-            if entries.len() == limit {
-                more = true;
-                return Ok(false);
-            }
-            entries.push(self.read_inventory(address)?);
-            last = Some(address);
-            Ok(true)
-        })?;
-        Ok(InventoryPage {
-            entries,
-            next: if more {
-                last.map(|after| InventoryCursor {
-                    view: self.identity,
-                    after,
-                })
-            } else {
-                None
-            },
-        })
     }
 
     /// Live marker scan is on-demand, never part of open or refresh.
@@ -266,8 +203,7 @@ impl PersistentView {
         let mut types = BTreeMap::<String, usize>::new();
         let mut statuses = [0usize; 4];
         let mut tiers = [0usize; 4];
-        self.visit_markers(None, |address| {
-            let entry = self.read_inventory(address)?;
+        self.visit_inventory(|entry| {
             total += 1;
             strict += usize::from(entry.conformance == "strict");
             *types.entry(entry.document_type).or_default() += 1;
@@ -283,7 +219,7 @@ impl PersistentView {
                 Some("human-reviewed") => 2,
                 _ => 3,
             }] += 1;
-            Ok(true)
+            Ok(())
         })?;
         let number = |count| {
             usize_to_js_number(count, "persistent logical count").map_err(PersistentError::from)

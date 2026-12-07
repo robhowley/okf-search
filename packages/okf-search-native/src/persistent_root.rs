@@ -12,7 +12,39 @@ use std::path::{Path, PathBuf};
 const FORMAT: &str = "okf-native\nformat=1\nschema=1\nanalyzer=1\npreparation=1\ntantivy=0.26.1\n";
 const LEASE: &str = "LEASE";
 
-pub(super) fn lock_writer(root: &Path) -> Result<File, PersistentError> {
+#[derive(Debug, Default)]
+pub(super) struct WriterRelease {
+    released: std::sync::Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl WriterRelease {
+    pub(super) fn wait(&self) {
+        let released = self.released.lock().unwrap();
+        drop(
+            self.changed
+                .wait_while(released, |released| !*released)
+                .unwrap(),
+        );
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct WriterGuard {
+    file: File,
+    pub(super) release: std::sync::Arc<WriterRelease>,
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        // Only the final Arc owner releases writer exclusivity.
+        let _ = FileExt::unlock(&self.file);
+        *self.release.released.lock().unwrap() = true;
+        self.release.changed.notify_all();
+    }
+}
+
+pub(super) fn lock_writer(root: &Path) -> Result<WriterGuard, PersistentError> {
     fs::create_dir_all(root)?;
     // Never truncate or remove lock files: every process must lock the same inode.
     let lock = OpenOptions::new()
@@ -24,7 +56,10 @@ pub(super) fn lock_writer(root: &Path) -> Result<File, PersistentError> {
     if !FileExt::try_lock_exclusive(&lock)? {
         return Err(PersistentError::WriterBusy);
     }
-    Ok(lock)
+    Ok(WriterGuard {
+        file: lock,
+        release: std::sync::Arc::default(),
+    })
 }
 
 fn validate_name(name: &str) -> Result<(), PersistentError> {
@@ -42,7 +77,7 @@ fn validate_name(name: &str) -> Result<(), PersistentError> {
 }
 
 pub(super) fn read_current(root: &Path) -> Result<Option<String>, PersistentError> {
-    let file = match File::open(root.join("CURRENT")) {
+    let file = match super::persistence::open_regular(&root.join("CURRENT")) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -79,7 +114,7 @@ pub(super) fn index_path(root: &Path, name: &str) -> PathBuf {
 }
 
 pub(super) fn check_format(path: &Path) -> Result<(), PersistentError> {
-    let file = match File::open(path.join("FORMAT")) {
+    let file = match super::persistence::open_regular(&path.join("FORMAT")) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Err(PersistentError::Invalid("missing index FORMAT".into()));
@@ -116,7 +151,7 @@ pub(super) fn open_leased(root: &Path) -> Result<(String, PathBuf, File), Persis
         let path = index_path(root, &name);
         // Open only an existing lease. Creating one could lock a different inode
         // from the directory's owner or a future reclaimer.
-        let lease = match File::open(path.join(LEASE)) {
+        let lease = match super::persistence::open_regular(&path.join(LEASE)) {
             Ok(lease) => lease,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if read_current(root)?.as_deref() != Some(&name) {
@@ -253,10 +288,10 @@ mod tests {
             return;
         };
         let root = Path::new(&root);
-        let _lock = if std::env::var_os("OKF_ROOT_WRITER_TEST").is_some() {
-            lock_writer(root).unwrap()
+        let (_writer, _lease) = if std::env::var_os("OKF_ROOT_WRITER_TEST").is_some() {
+            (Some(lock_writer(root).unwrap()), None)
         } else {
-            open_leased(root).unwrap().2
+            (None, Some(open_leased(root).unwrap().2))
         };
         fs::write(root.join("ready"), b"ready").unwrap();
         loop {
