@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
@@ -444,6 +444,29 @@ for (const damage of ["malformed CURRENT", "incompatible FORMAT", "corrupt meta.
     }
   });
 }
+
+test("directory CURRENT requires filesystem repair without allocating a recovery candidate", async (t) => {
+  const { indexPath, writer } = await fixture(t);
+  await writer.close();
+  const currentPath = join(indexPath, "CURRENT");
+  await rm(currentPath);
+  await mkdir(currentPath);
+  await writeFile(join(currentPath, "inspect-me"), "keep");
+  const before = (await readdir(indexPath)).sort();
+  for (const open of [
+    api.openPersistentReader,
+    api.openPersistentWriter,
+    (path) => api.rebuildPersistentIndex(path, []),
+  ]) {
+    await assert.rejects(open(indexPath), (error) => {
+      assert.equal(error.code, "ERR_OKF_CACHE_INVALID");
+      assert.match(error.cause.message, /CURRENT is a directory.*inspect.*move or remove/);
+      return true;
+    });
+    assert.deepEqual((await readdir(indexPath)).sort(), before);
+    assert.equal(await readFile(join(currentPath, "inspect-me"), "utf8"), "keep");
+  }
+});
 
 test("recovery requires an existing CURRENT and respects the writer lock", async (t) => {
   const { root, indexPath, writer } = await fixture(t);

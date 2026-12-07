@@ -266,7 +266,10 @@ try {
 ```
 
 Recovery requires an existing `CURRENT` entry, even if malformed, and does not
-read the broken target's contents or search old indexes. A missing index uses
+read the broken target's contents or search old indexes. If `CURRENT` is a
+directory, inspect it and move or remove that obstruction before opening or
+recovering. Failed unpublished builds report `ERR_OKF_WRITE`, not live-index
+corruption. A missing index uses
 `createPersistentIndex`. Reader open never mutates or repairs an index. These
 guarantees cover local process interruption, not power loss or network
 filesystems. RAM, `/prepared` and portable snapshot behavior stays unchanged.

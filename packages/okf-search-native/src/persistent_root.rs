@@ -113,7 +113,19 @@ fn metadata_error(error: std::io::Error) -> PersistentError {
     }
 }
 
+pub(super) fn check_current_obstruction(root: &Path) -> Result<(), PersistentError> {
+    match fs::symlink_metadata(root.join("CURRENT")) {
+        Ok(metadata) if metadata.is_dir() => Err(PersistentError::Invalid(
+            "CURRENT is a directory; inspect it, then move or remove the obstructing directory before opening or recovering the index".into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn read_current(root: &Path) -> Result<Option<String>, PersistentError> {
+    check_current_obstruction(root)?;
     let file = match open_regular(&root.join("CURRENT")) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -178,7 +190,7 @@ pub(super) fn check_format(path: &Path) -> Result<(), PersistentError> {
 /// follows replacement, so an error never reports a known successful publication.
 pub(super) fn publish_current(root: &Path, name: &str) -> Result<(), PersistentError> {
     validate_name(name)?;
-    check_format(&index_path(root, name))?;
+    check_format(&index_path(root, name)).map_err(PersistentError::for_candidate)?;
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     writeln!(temporary, "{name}")?;
     temporary.as_file().sync_all()?;

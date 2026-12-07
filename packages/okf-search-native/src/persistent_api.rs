@@ -82,6 +82,7 @@ fn project_error(error: PersistentError, path: &str, writing: bool) -> Preparati
         PersistentError::WriterBusy => "ERR_OKF_CACHE_BUSY",
         PersistentError::NotInitialized => "ERR_OKF_READ",
         PersistentError::Invalid(_) => "ERR_OKF_CACHE_INVALID",
+        PersistentError::BuildFailed(_) => "ERR_OKF_WRITE",
         PersistentError::RebuildRequired(_) => "ERR_OKF_REBUILD_REQUIRED",
         PersistentError::Unusable(_) => "ERR_OKF_WRITER_UNUSABLE",
         PersistentError::Uncertain(_) => "ERR_OKF_COMMIT_UNCERTAIN",
@@ -609,6 +610,44 @@ mod tests {
         WriteDocument {
             document: entry.into_document().unwrap(),
             fingerprint: format!("fixture:{id}"),
+        }
+    }
+
+    #[test]
+    fn candidate_build_failure_is_a_write_error_not_live_corruption() {
+        let error = project_error(
+            PersistentError::BuildFailed("candidate corrupted".into()),
+            "index",
+            true,
+        );
+        assert_eq!(error.code, "ERR_OKF_WRITE");
+        assert_eq!(error.path, "index");
+        assert!(
+            error
+                .cause
+                .unwrap()
+                .to_string()
+                .contains("candidate corrupted")
+        );
+        for (error, code) in [
+            (
+                PersistentError::RebuildRequired("live corruption".into()),
+                "ERR_OKF_REBUILD_REQUIRED",
+            ),
+            (
+                PersistentError::Invalid("invalid source".into()),
+                "ERR_OKF_CACHE_INVALID",
+            ),
+            (
+                PersistentError::Unusable("closed writer".into()),
+                "ERR_OKF_WRITER_UNUSABLE",
+            ),
+            (
+                PersistentError::Uncertain("publication".into()),
+                "ERR_OKF_COMMIT_UNCERTAIN",
+            ),
+        ] {
+            assert_eq!(project_error(error, "index", true).code, code);
         }
     }
 

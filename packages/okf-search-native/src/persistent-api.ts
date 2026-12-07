@@ -1,7 +1,9 @@
+// @ts-expect-error The facade typecheck intentionally excludes Node ambient types.
+import { resolve } from "node:path";
 import { PersistentBridge } from "../native.cjs";
 import type { LogicalIndexStats } from "../native.cjs";
 import { copyLogicalIndexStats, copySearchHit } from "./create-okf-search.js";
-import { nativeMessage, throwNativeError } from "./errors.js";
+import { OkfError, nativeMessage, throwNativeError } from "./errors.js";
 import { sanitizeSearchOptions } from "./search-options.js";
 import type {
   OkfDocumentInput,
@@ -120,9 +122,19 @@ export async function rebuildPersistentIndex(
   indexPath: string,
   inputs: readonly OkfDocumentInput[],
 ): Promise<OkfPersistentWriter> {
-  // The native call captures the absolute path before reading document getters,
-  // then snapshots UTF-16 inputs synchronously before scheduling worker work.
-  const handle = await callAsync(indexPath, () => PersistentBridge.recoverPersistentWriterRaw(indexPath, [...inputs]));
+  // Capture cwd before array getters/iterators run. Leave invalid raw values for
+  // native validation, including empty strings and non-string JavaScript calls.
+  const root = typeof indexPath === "string" && indexPath.length > 0 && !/[\0\uD800-\uDFFF]/u.test(indexPath)
+    ? resolve(indexPath) : indexPath;
+  let handle: unknown;
+  try {
+    handle = await callAsync(indexPath, () => PersistentBridge.recoverPersistentWriterRaw(root, [...inputs]));
+  } catch (error) {
+    if (error instanceof OkfError && error.path === root) {
+      throw new OkfError(error.code, indexPath, { field: error.field, cause: error.cause });
+    }
+    throw error;
+  }
   return writerFacade(indexPath, handle);
 }
 

@@ -40,6 +40,8 @@ pub(crate) enum PersistentError {
     NotInitialized,
     #[error(transparent)]
     Tantivy(tantivy::TantivyError),
+    #[error("unpublished persistent index build failed: {0}")]
+    BuildFailed(String),
     #[error("writer must be reopened: {0}")]
     Unusable(String),
     #[error(
@@ -53,6 +55,15 @@ pub(crate) enum PersistentError {
 }
 
 type Result<T> = std::result::Result<T, PersistentError>;
+
+impl PersistentError {
+    pub(super) fn for_candidate(self) -> Self {
+        match self {
+            Self::RebuildRequired(cause) => Self::BuildFailed(cause),
+            error => error,
+        }
+    }
+}
 
 impl From<tantivy::TantivyError> for PersistentError {
     fn from(error: tantivy::TantivyError) -> Self {
@@ -195,6 +206,8 @@ impl PersistentWriter {
     /// reclamation. Existing roots are never silently replaced.
     pub(crate) fn create(root_path: &Path, documents: Vec<WriteDocument>) -> Result<Self> {
         let root_path = &std::path::absolute(root_path)?;
+        std::fs::create_dir_all(root_path)?;
+        let root_path = &std::fs::canonicalize(root_path)?;
         let lock = Arc::new(root::lock_writer(root_path)?);
         if root::read_current(root_path)?.is_some() {
             return Err(PersistentError::Invalid("already initialized".into()));
@@ -215,9 +228,11 @@ impl PersistentWriter {
             }
             Err(error) => return Err(error.into()),
         }
+        let root_path = &std::fs::canonicalize(root_path)?;
         let lock = Arc::new(root::lock_writer(root_path)?);
         // Recheck after acquiring exclusivity. No read of malformed metadata.
         std::fs::symlink_metadata(root_path.join("CURRENT"))?;
+        root::check_current_obstruction(root_path)?;
         let (candidate, _) = Self::build_target(root_path, documents, lock)?;
         root::publish_current(root_path, &candidate.reader.view().directory)?;
         Ok(candidate)
@@ -229,52 +244,57 @@ impl PersistentWriter {
         lock: Arc<root::WriterGuard>,
     ) -> Result<(Self, u64)> {
         validate_inputs(documents.iter())?;
-        let release = Arc::clone(&lock.release);
-        let name = root::allocate_index(root_path)?;
-        let path = root::index_path(root_path, &name);
-        let (schema, fields) = persistent_schema();
-        let directory = WriterDirectory::new(&path, Arc::clone(&lock))?;
-        let target_release = Arc::clone(&directory.guard.release);
-        #[cfg(test)]
-        let gate = Arc::clone(&directory.gate);
-        #[cfg(test)]
-        let fail_write = Arc::clone(&directory.fail_write);
-        let index = Index::create(directory, schema, Default::default())?;
-        index.tokenizers().register(TOKENIZER, analyzer());
-        let mut writer = index.writer(WRITER_HEAP_BYTES)?;
-        for document in &documents {
-            stage_document(&writer, &fields, document)?;
-        }
-        let opstamp = writer.commit()?;
-        #[cfg(test)]
-        root::test_pause(root_path, "build");
-        // Validate a complete leased view before publication without scanning
-        // the active corpus or creating a heap forward table.
-        let lease = root::open_regular(&path.join("LEASE"))?;
-        fs4::fs_std::FileExt::lock_shared(&lease)?;
-        let reader = PersistentReader::from_target(root_path, name.clone(), &path, lease)?;
-        Ok((
-            Self {
-                writer: Some(writer),
-                root: root_path.to_owned(),
-                lock: Some(lock),
-                target_release,
-                reader,
-                fields,
-                release,
-                #[cfg(test)]
-                fail_write,
-                #[cfg(test)]
-                gate,
-                #[cfg(test)]
-                fault: None,
-            },
-            opstamp,
-        ))
+        (|| {
+            let release = Arc::clone(&lock.release);
+            let name = root::allocate_index(root_path)?;
+            let path = root::index_path(root_path, &name);
+            let (schema, fields) = persistent_schema();
+            let directory = WriterDirectory::new(&path, Arc::clone(&lock))?;
+            let target_release = Arc::clone(&directory.guard.release);
+            #[cfg(test)]
+            let gate = Arc::clone(&directory.gate);
+            #[cfg(test)]
+            let fail_write = Arc::clone(&directory.fail_write);
+            let index = Index::create(directory, schema, Default::default())?;
+            index.tokenizers().register(TOKENIZER, analyzer());
+            let mut writer = index.writer(WRITER_HEAP_BYTES)?;
+            for document in &documents {
+                stage_document(&writer, &fields, document)?;
+            }
+            let opstamp = writer.commit()?;
+            #[cfg(test)]
+            root::test_pause(root_path, "build");
+            // Validate a complete leased view before publication without scanning
+            // the active corpus or creating a heap forward table.
+            let lease = root::open_regular(&path.join("LEASE"))?;
+            fs4::fs_std::FileExt::lock_shared(&lease)?;
+            let reader = PersistentReader::from_target(root_path, name.clone(), &path, lease)?;
+            Ok((
+                Self {
+                    writer: Some(writer),
+                    root: root_path.to_owned(),
+                    lock: Some(lock),
+                    target_release,
+                    reader,
+                    fields,
+                    release,
+                    #[cfg(test)]
+                    fail_write,
+                    #[cfg(test)]
+                    gate,
+                    #[cfg(test)]
+                    fault: None,
+                },
+                opstamp,
+            ))
+        })()
+        .map_err(PersistentError::for_candidate)
     }
 
     pub(crate) fn open(root_path: &Path) -> Result<Self> {
         let root_path = &std::path::absolute(root_path)?;
+        std::fs::create_dir_all(root_path)?;
+        let root_path = &std::fs::canonicalize(root_path)?;
         let lock = Arc::new(root::lock_writer(root_path)?);
         let release = Arc::clone(&lock.release);
         let reader = PersistentReader::open(root_path)?;

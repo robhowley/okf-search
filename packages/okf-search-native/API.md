@@ -315,7 +315,11 @@ Failed refresh preserves their old usable view.
 published but malformed, incompatible or corrupt root. Close any writer first.
 It requires an existing `CURRENT` entry, replaces from supplied sources without
 reading the broken target's contents, and returns the new open writer. It does
-not search old directories for a candidate. For a missing index use
+not search old directories for a candidate. A directory at `CURRENT` is an
+`ERR_OKF_CACHE_INVALID` obstruction: inspect it, then move or remove it before
+opening or recovering. Recovery rejects it before building a candidate.
+Unpublished candidate corruption reports `ERR_OKF_WRITE`; it does not imply the
+published index needs recovery. For a missing index use
 `createPersistentIndex`, not recovery. Reader open never initializes, repairs or
 mutates an index. Recovery does not change portable snapshots or their APIs.
 

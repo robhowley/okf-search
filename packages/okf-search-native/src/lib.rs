@@ -1600,7 +1600,7 @@ pub(crate) fn search_committed(
     forward_fields: Option<&forward_fields::ForwardFields>,
     text: &str,
     options: Option<SearchOptions>,
-) -> NapiResult<Vec<SearchHit>> {
+) -> Result<Vec<SearchHit>, CommittedSearchError> {
     search_committed_impl(
         searcher,
         fields,
@@ -1610,7 +1610,6 @@ pub(crate) fn search_committed(
         #[cfg(test)]
         || Ok(()),
     )
-    .map_err(CommittedSearchError::into_napi)
 }
 
 fn search_committed_impl(

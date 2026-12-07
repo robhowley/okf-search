@@ -51,8 +51,8 @@ type PersistentBatch = Assert<Same<OkfPersistentWriter["applyBatch"], (ops: read
 type PersistentRebuild = Assert<Same<OkfPersistentWriter["rebuild"], (inputs: readonly OkfDocumentInput[]) => Promise<OkfPersistentRebuild>>>;
 type PersistentRecover = Assert<Same<typeof rebuildPersistentIndex, (indexPath: string, inputs: readonly OkfDocumentInput[]) => Promise<OkfPersistentWriter>>>;
 type PersistentReclaim = Assert<Same<OkfPersistentWriter["reclaimRetired"], () => Promise<OkfPersistentReclaim>>>;
-type RebuildResult = Assert<Same<OkfPersistentRebuild, { opstamp: string; retirementError?: string }>>;
-type ReclaimResult = Assert<Same<OkfPersistentReclaim, { removed: number; retained: number }>>;
+type RebuildResult = Assert<Same<OkfPersistentRebuild, { readonly opstamp: string; readonly retirementError?: string }>>;
+type ReclaimResult = Assert<Same<OkfPersistentReclaim, { readonly removed: number; readonly retained: number }>>;
 // @ts-expect-error Live recovery errors must not expand the RAM/snapshot error union.
 const rebuildRamError: OkfErrorCode = "ERR_OKF_REBUILD_REQUIRED";
 void rebuildRamError;

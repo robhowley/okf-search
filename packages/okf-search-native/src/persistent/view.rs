@@ -101,6 +101,23 @@ impl PersistentReader {
     }
 }
 
+fn search_error(error: CommittedSearchError) -> Error {
+    let cause = match error {
+        CommittedSearchError::Index(EngineError::StoredInvariant(cause)) => cause,
+        CommittedSearchError::Index(EngineError::Tantivy(
+            error @ tantivy::TantivyError::DataCorruption(_),
+        )) => error.to_string(),
+        error => return error.into_napi(),
+    };
+    Error::new(
+        Status::GenericFailure,
+        format!(
+            "[ERR_OKF_REBUILD_REQUIRED] {}",
+            PersistentError::RebuildRequired(cause)
+        ),
+    )
+}
+
 impl PersistentView {
     pub(crate) fn search(
         &self,
@@ -108,6 +125,7 @@ impl PersistentView {
         options: Option<SearchOptions>,
     ) -> NapiResult<Vec<SearchHit>> {
         search_committed(&self.searcher, &self.fields.search, None, text, options)
+            .map_err(search_error)
     }
 
     pub(crate) fn section_count(&self) -> u64 {

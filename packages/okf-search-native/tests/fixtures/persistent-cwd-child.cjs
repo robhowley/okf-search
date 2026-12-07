@@ -54,6 +54,46 @@ const api = require(entry);
   assert.equal(other.search("wrongcwd").length, 1);
   assert.equal(other.search("writerlocation").length, 0);
   await other.close();
+
+  for (const mode of ["element getter", "iterator"]) {
+    process.chdir(first);
+    const inputs = [input("recovered")];
+    if (mode === "element getter") {
+      Object.defineProperty(inputs, 0, { get() {
+        process.chdir(second);
+        return input("recovered");
+      } });
+    } else {
+      inputs[Symbol.iterator] = function* () {
+        process.chdir(second);
+        yield input("recovered");
+      };
+    }
+    const recovered = await api.rebuildPersistentIndex("./index", inputs);
+    await recovered.close();
+    const intended = await api.openPersistentReader(join(first, "index"));
+    const untouched = await api.openPersistentReader(join(second, "index"));
+    assert.equal(intended.search("recovered").length, 1, mode);
+    assert.equal(untouched.search("wrongcwd").length, 1, mode);
+    assert.equal(untouched.search("recovered").length, 0, mode);
+    await intended.close();
+    await untouched.close();
+  }
+
+  process.chdir(first);
+  const locked = await api.openPersistentWriter("./index");
+  await assert.rejects(api.rebuildPersistentIndex("./index", []), (error) => {
+    assert.equal(error.code, "ERR_OKF_CACHE_BUSY");
+    assert.equal(error.path, "./index");
+    return true;
+  });
+  await locked.close();
+  for (const path of ["", "bad\0/../index", "\ud800/../index"]) {
+    await assert.rejects(api.rebuildPersistentIndex(path, []), { code: "ERR_OKF_FIELD", field: "indexPath" });
+  }
+  for (const path of [null, undefined, 7, {}, ["index"]]) {
+    await assert.rejects(api.rebuildPersistentIndex(path, []), { code: "StringExpected" });
+  }
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

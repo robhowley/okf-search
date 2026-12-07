@@ -70,6 +70,161 @@ fn replacement_keeps_mmaps_and_invalid_input_keeps_old_writer_then_reclaims_on_r
     writer.close().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn retargeting_root_symlink_does_not_redirect_rebuild_or_reclaim() {
+    use std::os::unix::fs::symlink;
+    for mode in ["create", "open", "recover"] {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        let link = temp.path().join("live");
+        fs::create_dir(&a).unwrap();
+        symlink(&a, &link).unwrap();
+        let mut writer = match mode {
+            "create" => PersistentWriter::create(&link, vec![input("a", "original")]),
+            "open" => {
+                initialized(&a);
+                PersistentWriter::open(&link)
+            }
+            "recover" => {
+                initialized(&a);
+                fs::write(a.join("CURRENT"), b"broken").unwrap();
+                PersistentWriter::recover(&link, vec![input("a", "original")])
+            }
+            _ => unreachable!(),
+        }
+        .unwrap();
+        let old = writer.view().directory.clone();
+        let mut other = PersistentWriter::create(&b, vec![input("b", "independent")]).unwrap();
+        let other_current = fs::read(b.join("CURRENT")).unwrap();
+        let abandoned = root::allocate_index(&b).unwrap();
+        let other_entries = fs::read_dir(&b).unwrap().count();
+        fs::remove_file(&link).unwrap();
+        symlink(&b, &link).unwrap();
+        assert!(matches!(
+            PersistentWriter::open(&a),
+            Err(PersistentError::WriterBusy)
+        ));
+        writer.rebuild(vec![input("c", "replacement")]).unwrap();
+        assert_eq!(
+            root::read_current(&a).unwrap().unwrap(),
+            writer.view().directory
+        );
+        assert_eq!(ids(&writer.view(), "replacement"), ["c"]);
+        assert!(writer.reclaim_retired().unwrap().removed >= 1);
+        assert!(!root::index_path(&a, &old).exists());
+        assert_eq!(fs::read(b.join("CURRENT")).unwrap(), other_current);
+        assert_eq!(fs::read_dir(&b).unwrap().count(), other_entries);
+        assert!(root::index_path(&b, &abandoned).is_dir());
+        other.apply_batch(vec![upsert("d", "independent")]).unwrap();
+        writer.close().unwrap();
+        other.close().unwrap();
+    }
+}
+
+#[test]
+fn directory_current_requires_filesystem_repair_without_allocating_a_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    let current = temp.path().join("CURRENT");
+    fs::create_dir(&current).unwrap();
+    fs::write(current.join("inspect-me"), b"preserve").unwrap();
+    let lock = root::lock_writer(temp.path()).unwrap();
+    // Writer exclusivity still precedes CURRENT inspection.
+    assert!(matches!(
+        PersistentWriter::open(temp.path()),
+        Err(PersistentError::WriterBusy)
+    ));
+    assert!(matches!(
+        PersistentWriter::recover(temp.path(), vec![]),
+        Err(PersistentError::WriterBusy)
+    ));
+    drop(lock);
+    for error in [
+        PersistentReader::open(temp.path()).err().unwrap(),
+        PersistentWriter::open(temp.path()).err().unwrap(),
+        PersistentWriter::recover(temp.path(), vec![input("c", "replacement")])
+            .err()
+            .unwrap(),
+    ] {
+        assert!(matches!(error, PersistentError::Invalid(_)));
+        let message = error.to_string();
+        assert!(message.contains("CURRENT is a directory"), "{message}");
+        assert!(message.contains("inspect"), "{message}");
+        assert!(message.contains("move or remove"), "{message}");
+    }
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    assert_eq!(fs::read(current.join("inspect-me")).unwrap(), b"preserve");
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_replaces_current_symlink_without_mutating_its_directory_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("inspect-me"), b"preserve").unwrap();
+    std::os::unix::fs::symlink(target.path(), temp.path().join("CURRENT")).unwrap();
+    let writer = PersistentWriter::recover(temp.path(), vec![input("c", "replacement")]).unwrap();
+    assert_eq!(ids(&writer.view(), "replacement"), ["c"]);
+    assert!(
+        fs::symlink_metadata(temp.path().join("CURRENT"))
+            .unwrap()
+            .is_file()
+    );
+    assert_eq!(
+        fs::read(target.path().join("inspect-me")).unwrap(),
+        b"preserve"
+    );
+    writer.close().unwrap();
+}
+
+#[test]
+fn missing_root_open_and_create_keep_their_existing_initialization_behavior() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("missing").join("root");
+    assert!(matches!(
+        PersistentReader::open(&path),
+        Err(PersistentError::NotInitialized)
+    ));
+    assert!(!path.exists());
+    assert!(matches!(
+        PersistentWriter::open(&path),
+        Err(PersistentError::NotInitialized)
+    ));
+    assert!(path.join("WRITER_LOCK").is_file());
+    let writer = PersistentWriter::create(&path, vec![]).unwrap();
+    writer.close().unwrap();
+    let new_path = temp.path().join("new").join("root");
+    PersistentWriter::create(&new_path, vec![])
+        .unwrap()
+        .close()
+        .unwrap();
+    assert!(new_path.join("CURRENT").is_file());
+}
+
+#[test]
+fn candidate_format_failure_does_not_reclassify_live_corruption() {
+    let temp = tempfile::tempdir().unwrap();
+    initialized(temp.path());
+    let current = root::read_current(temp.path()).unwrap();
+    let _lock = root::lock_writer(temp.path()).unwrap();
+    let candidate = root::allocate_index(temp.path()).unwrap();
+    fs::write(
+        root::index_path(temp.path(), &candidate).join("FORMAT"),
+        b"broken",
+    )
+    .unwrap();
+    assert!(matches!(
+        root::publish_current(temp.path(), &candidate),
+        Err(PersistentError::BuildFailed(_))
+    ));
+    assert!(matches!(
+        root::check_format(&root::index_path(temp.path(), &candidate)),
+        Err(PersistentError::RebuildRequired(_))
+    ));
+    assert_eq!(root::read_current(temp.path()).unwrap(), current);
+}
+
 #[test]
 fn detected_corruption_requires_explicit_recovery_without_reading_broken_current() {
     let absent = tempfile::tempdir().unwrap();
@@ -213,33 +368,35 @@ fn interrupted_builds_and_real_current_replace_restart_on_the_correct_complete_t
 
 #[test]
 fn failed_candidate_validation_preserves_old_publication_and_writer() {
-    let temp = tempfile::tempdir().unwrap();
-    initialized(temp.path());
-    let old = root::read_current(temp.path()).unwrap().unwrap();
-    let mut child = rebuild_child(temp.path(), "invalid-build", "build");
-    wait_for(&temp.path().join("rebuild-ready"));
-    let candidate = fs::read_dir(temp.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.is_dir() && path.file_name().unwrap() != old.as_str())
-        .unwrap();
-    fs::write(candidate.join("meta.json"), b"not json").unwrap();
-    signal(temp.path(), "rebuild-release");
-    assert!(child.0.wait().unwrap().success());
-    assert_eq!(
-        root::read_current(temp.path()).unwrap().as_deref(),
-        Some(old.as_str())
-    );
-    assert!(
-        PersistentReader::open(temp.path())
+    for file in ["meta.json", "FORMAT"] {
+        let temp = tempfile::tempdir().unwrap();
+        initialized(temp.path());
+        let old = root::read_current(temp.path()).unwrap().unwrap();
+        let mut child = rebuild_child(temp.path(), "invalid-build", "build");
+        wait_for(&temp.path().join("rebuild-ready"));
+        let candidate = fs::read_dir(temp.path())
             .unwrap()
-            .view()
-            .lookup("d")
-            .unwrap()
-            .is_some()
-    );
-    let mut writer = PersistentWriter::open(temp.path()).unwrap();
-    assert_eq!(writer.reclaim_retired().unwrap().removed, 1);
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir() && path.file_name().unwrap() != old.as_str())
+            .unwrap();
+        fs::write(candidate.join(file), b"not json").unwrap();
+        signal(temp.path(), "rebuild-release");
+        assert!(child.0.wait().unwrap().success());
+        assert_eq!(
+            root::read_current(temp.path()).unwrap().as_deref(),
+            Some(old.as_str())
+        );
+        assert!(
+            PersistentReader::open(temp.path())
+                .unwrap()
+                .view()
+                .lookup("d")
+                .unwrap()
+                .is_some()
+        );
+        let mut writer = PersistentWriter::open(temp.path()).unwrap();
+        assert_eq!(writer.reclaim_retired().unwrap().removed, 1);
+    }
 }
 
 #[test]
@@ -508,7 +665,7 @@ fn process_child() {
             let mut writer = PersistentWriter::open(&path).unwrap();
             assert!(matches!(
                 writer.rebuild(vec![input("c", "replacement")]),
-                Err(PersistentError::RebuildRequired(_))
+                Err(PersistentError::BuildFailed(cause)) if !cause.is_empty()
             ));
             writer.apply_batch(vec![upsert("d", "preserved")]).unwrap();
             writer.close().unwrap();
