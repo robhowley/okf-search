@@ -64,7 +64,7 @@ type Same<T, U> =
   (<V>() => V extends T ? 1 : 2) extends
   (<V>() => V extends U ? 1 : 2) ? true : false;
 type Assert<T extends true> = T;
-type PersistentErrors = Assert<Same<OkfPersistentErrorCode, "ERR_OKF_COMMIT_UNCERTAIN" | "ERR_OKF_HANDLE_CLOSED">>;
+type PersistentErrors = Assert<Same<OkfPersistentErrorCode, "ERR_OKF_COMMIT_UNCERTAIN" | "ERR_OKF_WRITER_UNUSABLE" | "ERR_OKF_HANDLE_CLOSED">>;
 const closedPersistentError: OkfPersistentError = new OkfPersistentError("ERR_OKF_HANDLE_CLOSED", "Closed");
 void closedPersistentError;
 type PersistentCreate = Assert<Same<typeof createPersistentIndex, (indexPath: string) => Promise<OkfPersistentWriter>>>;

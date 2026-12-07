@@ -264,7 +264,7 @@ Degraded but indexable input is accepted, as in RAM mode.
 
 - **Rejected before publication:** no part of the batch is visible. Validation
   rejection leaves the writer usable. A staging failure invalidates it and
-  reports `ERR_OKF_INDEX_UNUSABLE`; close and reopen rather than retrying it.
+  reports `ERR_OKF_WRITER_UNUSABLE`; close and reopen rather than retrying it.
 - **Confirmed commit:** resolves with a lossless decimal-string `opstamp`.
   Compare using `BigInt`, not `Number`. `refreshError` means publication succeeded
   but the writer's own view refresh failed. It is a health warning, not a rejected
@@ -273,13 +273,13 @@ Degraded but indexable input is accepted, as in RAM mode.
   reconcile touched IDs and fingerprints before retrying; do not assume rollback.
 
 `OkfPersistentError` and its separate `OkfPersistentErrorCode` expose
-`ERR_OKF_COMMIT_UNCERTAIN` and `ERR_OKF_HANDLE_CLOSED`. Existing `OkfErrorCode`
+`ERR_OKF_COMMIT_UNCERTAIN`, `ERR_OKF_WRITER_UNUSABLE` and
+`ERR_OKF_HANDLE_CLOSED`. Existing `OkfErrorCode`
 and snapshot storage unions are unchanged. Other persistent failures reuse
 `OkfError`: `ERR_OKF_READ` for missing/unreadable opens,
 `ERR_OKF_CACHE_INVALID` for invalid format, cursor or ownership,
 `ERR_OKF_CACHE_BUSY` for writer contention, `ERR_OKF_WRITE` for write I/O,
-`ERR_OKF_INDEX_UNUSABLE` for invalidated writers, and `ERR_OKF_FIELD` or
-`ERR_OKF_PARSE` for raw input. Unsupported format versions are rejected, never
+and `ERR_OKF_FIELD` or `ERR_OKF_PARSE` for raw input. Unsupported format versions are rejected, never
 silently rebuilt. Invalid search options remain `TypeError`.
 
 ### Inventory, fingerprints and statistics
