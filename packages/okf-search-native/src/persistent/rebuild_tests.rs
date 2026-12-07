@@ -157,7 +157,7 @@ fn permissions_are_not_reported_as_corruption_and_nonremovable_targets_are_retry
     let name = root::read_current(temp.path()).unwrap().unwrap();
     let meta = root::index_path(temp.path(), &name).join("meta.json");
     let permissions = fs::metadata(&meta).unwrap().permissions();
-    fs::set_permissions(&meta, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&meta, fs::Permissions::from_mode(0o0)).unwrap();
     let error = PersistentReader::open(temp.path()).err().unwrap();
     assert!(
         !matches!(error, PersistentError::RebuildRequired(_)),
