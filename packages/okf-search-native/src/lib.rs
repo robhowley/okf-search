@@ -3,6 +3,8 @@
 mod filesystem;
 mod forward_fields;
 mod persistence;
+mod persistent;
+mod persistent_root;
 mod preparation;
 mod query;
 mod raw_api;
@@ -380,6 +382,10 @@ fn analyzer() -> TextAnalyzer {
 }
 
 fn schema() -> (Schema, Fields) {
+    schema_with_path_options(STORED.into())
+}
+
+fn schema_with_path_options(path_options: TextOptions) -> (Schema, Fields) {
     let mut builder = Schema::builder();
     let indexed = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
@@ -392,7 +398,7 @@ fn schema() -> (Schema, Fields) {
     let document_id = builder.add_text_field("document_id", STRING | STORED);
     let conformance = builder.add_text_field("conformance", STRING | STORED);
     let title = builder.add_text_field("title", indexed_stored.clone());
-    let path = builder.add_text_field("path", STORED);
+    let path = builder.add_text_field("path", path_options);
     let type_text = builder.add_text_field("type_text", indexed.clone());
     // Filter-only metadata is indexed but deliberately not stored. Search must
     // express these constraints inside Tantivy instead of reading every top hit
@@ -1532,122 +1538,189 @@ impl Engine {
 
     fn search(&self, text: &str, options: Option<SearchOptions>) -> NapiResult<Vec<SearchHit>> {
         self.usable().map_err(native_error)?;
-        let plan = QueryPlan {
-            terms: tokenize(text.trim()),
-            options: resolve_options(options)?,
-        };
-        if plan.terms.is_empty() || plan.options.limit == 0 {
-            return Ok(Vec::new());
-        }
-        let query = build_query(&plan, &self.fields).expect("non-empty query");
-        let searcher = self.reader.searcher();
-        let live = searcher.num_docs() as usize;
-        if live == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut fetch = plan
-            .options
-            .limit
-            .saturating_mul(4)
-            .max(FETCH_FLOOR)
-            .min(live);
-        #[cfg(test)]
-        if let Some(result) = self.query_results.lock().pop_front() {
-            result.map_err(|error| native_error(error.into()))?;
-        }
-        #[cfg(test)]
-        SEARCH_WORK.with(|work| work.borrow_mut().collections += 1);
-        let top = searcher
-            .search(query.as_ref(), &MatchScores)
-            .map_err(|e| native_error(e.into()))?;
-        // Tantivy 0.26.1 sorts by descending score, then DocAddress.
-        // Widen the same immutable result, loading only its newly exposed suffix.
-        let mut materialized = 0;
-        let mut candidates = Vec::with_capacity(fetch.min(top.len()));
-        let selected = loop {
+        match search_committed_impl(
+            &self.reader.searcher(),
+            &self.fields,
+            self.forward_fields.as_ref(),
+            text,
+            options,
             #[cfg(test)]
-            SEARCH_WORK.with(|work| work.borrow_mut().materialization_windows += 1);
-            let has_more = top.len() > fetch;
-            for (score, address) in top.iter().take(fetch).skip(materialized).copied() {
-                let record = match read_record(&searcher, &self.fields, address) {
-                    Ok(record) => record,
-                    Err(EngineError::StoredInvariant(cause)) => {
-                        return self.poison(cause).map_err(native_error);
-                    }
-                    Err(error) => return Err(native_error(error)),
-                };
-                candidates.push(Candidate { score, record });
+            || self.query_results.lock().pop_front().unwrap_or(Ok(())),
+        ) {
+            Ok(hits) => Ok(hits),
+            Err(CommittedSearchError::Index(EngineError::StoredInvariant(cause))) => {
+                self.poison(cause).map_err(native_error)
             }
-            materialized = fetch.min(top.len());
-            let ranked = collapse(candidates);
-            let enough = ranked.len() >= plan.options.limit;
-            let boundary = enough.then(|| ranked[plan.options.limit - 1].score);
-            let next_score = top.get(fetch).map(|(score, _)| *score);
-            let closed = matches!((boundary, next_score), (Some(a), Some(b)) if b < a)
-                || matches!((boundary, next_score), (Some(_), None));
-            if !has_more || (enough && closed) || fetch >= live {
-                break ranked;
-            }
-            let next = fetch.saturating_mul(2).min(live);
-            if next == fetch {
-                break ranked;
-            }
-            // A discarded section cannot beat its document's retained winner later.
-            candidates = ranked;
-            fetch = next;
-        };
-
-        let selected = selected
-            .into_iter()
-            .take(plan.options.limit)
-            .collect::<Vec<_>>();
-        let snippet_terms =
-            if selected.is_empty() || !plan.options.fields.contains(&SearchField::Body) {
-                Vec::new()
-            } else {
-                #[cfg(test)]
-                {
-                    snippet_terms_counted(&plan)
-                }
-                #[cfg(not(test))]
-                {
-                    snippet_terms(&plan)
-                }
-            };
-
-        let annotations = match self.selected_annotations(&searcher, &plan, &selected) {
-            Ok(annotations) => annotations,
-            Err(EngineError::StoredInvariant(cause)) => {
-                return self.poison(cause).map_err(native_error);
-            }
-            Err(error) => return Err(native_error(error)),
-        };
-        Ok(selected
-            .into_iter()
-            .zip(annotations)
-            .map(|(candidate, fields)| to_hit(&plan, &snippet_terms, candidate, fields))
-            .collect())
+            Err(error) => Err(error.into_napi()),
+        }
     }
 
+    #[cfg(test)]
     fn selected_annotations(
         &self,
         searcher: &tantivy::Searcher,
         plan: &QueryPlan,
         selected: &[Candidate],
     ) -> Result<Vec<Vec<String>>, EngineError> {
-        forward_fields::validate_selected_addresses(searcher, selected)?;
-        if let Some(view) = &self.forward_fields
-            && view.matches_searcher(searcher)
-        {
-            #[cfg(test)]
-            SEARCH_WORK.with(|work| work.borrow_mut().forward_dispatches += 1);
-            view.matched_fields(searcher, plan, selected)
-        } else {
-            #[cfg(test)]
-            SEARCH_WORK.with(|work| work.borrow_mut().fallback_dispatches += 1);
-            forward_fields::batched_matched_fields(searcher, &self.fields, plan, selected)
+        selected_annotations(
+            searcher,
+            &self.fields,
+            self.forward_fields.as_ref(),
+            plan,
+            selected,
+        )
+    }
+}
+
+#[derive(Debug, ThisError)]
+enum CommittedSearchError {
+    #[error(transparent)]
+    Options(Error),
+    #[error(transparent)]
+    Index(#[from] EngineError),
+}
+
+impl CommittedSearchError {
+    fn into_napi(self) -> Error {
+        match self {
+            Self::Options(error) => error,
+            Self::Index(EngineError::StoredInvariant(cause)) => {
+                native_error(EngineError::Poisoned(cause))
+            }
+            Self::Index(error) => native_error(error),
         }
+    }
+}
+
+/// Search one pinned committed generation, using postings when no matching forward table exists.
+pub(crate) fn search_committed(
+    searcher: &tantivy::Searcher,
+    fields: &Fields,
+    forward_fields: Option<&forward_fields::ForwardFields>,
+    text: &str,
+    options: Option<SearchOptions>,
+) -> NapiResult<Vec<SearchHit>> {
+    search_committed_impl(
+        searcher,
+        fields,
+        forward_fields,
+        text,
+        options,
+        #[cfg(test)]
+        || Ok(()),
+    )
+    .map_err(CommittedSearchError::into_napi)
+}
+
+fn search_committed_impl(
+    searcher: &tantivy::Searcher,
+    fields: &Fields,
+    forward_fields: Option<&forward_fields::ForwardFields>,
+    text: &str,
+    options: Option<SearchOptions>,
+    #[cfg(test)] before_collect: impl FnOnce() -> tantivy::Result<()>,
+) -> Result<Vec<SearchHit>, CommittedSearchError> {
+    let plan = QueryPlan {
+        terms: tokenize(text.trim()),
+        options: resolve_options(options).map_err(CommittedSearchError::Options)?,
+    };
+    if plan.terms.is_empty() || plan.options.limit == 0 {
+        return Ok(Vec::new());
+    }
+    let query = build_query(&plan, fields).expect("non-empty query");
+    let live = searcher.num_docs() as usize;
+    if live == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut fetch = plan
+        .options
+        .limit
+        .saturating_mul(4)
+        .max(FETCH_FLOOR)
+        .min(live);
+    #[cfg(test)]
+    before_collect().map_err(EngineError::from)?;
+    #[cfg(test)]
+    SEARCH_WORK.with(|work| work.borrow_mut().collections += 1);
+    let top = searcher
+        .search(query.as_ref(), &MatchScores)
+        .map_err(EngineError::from)?;
+    // Tantivy 0.26.1 sorts by descending score, then DocAddress.
+    // Widen the same immutable result, loading only its newly exposed suffix.
+    let mut materialized = 0;
+    let mut candidates = Vec::with_capacity(fetch.min(top.len()));
+    let selected = loop {
+        #[cfg(test)]
+        SEARCH_WORK.with(|work| work.borrow_mut().materialization_windows += 1);
+        let has_more = top.len() > fetch;
+        for (score, address) in top.iter().take(fetch).skip(materialized).copied() {
+            let record = read_record(searcher, fields, address)?;
+            candidates.push(Candidate { score, record });
+        }
+        materialized = fetch.min(top.len());
+        let ranked = collapse(candidates);
+        let enough = ranked.len() >= plan.options.limit;
+        let boundary = enough.then(|| ranked[plan.options.limit - 1].score);
+        let next_score = top.get(fetch).map(|(score, _)| *score);
+        let closed = matches!((boundary, next_score), (Some(a), Some(b)) if b < a)
+            || matches!((boundary, next_score), (Some(_), None));
+        if !has_more || (enough && closed) || fetch >= live {
+            break ranked;
+        }
+        let next = fetch.saturating_mul(2).min(live);
+        if next == fetch {
+            break ranked;
+        }
+        // A discarded section cannot beat its document's retained winner later.
+        candidates = ranked;
+        fetch = next;
+    };
+
+    let selected = selected
+        .into_iter()
+        .take(plan.options.limit)
+        .collect::<Vec<_>>();
+    let snippet_terms = if selected.is_empty() || !plan.options.fields.contains(&SearchField::Body)
+    {
+        Vec::new()
+    } else {
+        #[cfg(test)]
+        {
+            snippet_terms_counted(&plan)
+        }
+        #[cfg(not(test))]
+        {
+            snippet_terms(&plan)
+        }
+    };
+
+    let annotations = selected_annotations(searcher, fields, forward_fields, &plan, &selected)?;
+    Ok(selected
+        .into_iter()
+        .zip(annotations)
+        .map(|(candidate, fields)| to_hit(&plan, &snippet_terms, candidate, fields))
+        .collect())
+}
+
+fn selected_annotations(
+    searcher: &tantivy::Searcher,
+    fields: &Fields,
+    forward_fields: Option<&forward_fields::ForwardFields>,
+    plan: &QueryPlan,
+    selected: &[Candidate],
+) -> Result<Vec<Vec<String>>, EngineError> {
+    forward_fields::validate_selected_addresses(searcher, selected)?;
+    if let Some(view) = forward_fields
+        && view.matches_searcher(searcher)
+    {
+        #[cfg(test)]
+        SEARCH_WORK.with(|work| work.borrow_mut().forward_dispatches += 1);
+        view.matched_fields(searcher, plan, selected)
+    } else {
+        #[cfg(test)]
+        SEARCH_WORK.with(|work| work.borrow_mut().fallback_dispatches += 1);
+        forward_fields::batched_matched_fields(searcher, fields, plan, selected)
     }
 }
 
@@ -1835,6 +1908,15 @@ fn add_section(
     document: &PreparedDocument,
     section: &PreparedSection,
 ) -> Result<(), EngineError> {
+    writer.add_document(section_document(fields, document, section))?;
+    Ok(())
+}
+
+fn section_document(
+    fields: &Fields,
+    document: &PreparedDocument,
+    section: &PreparedSection,
+) -> TantivyDocument {
     // `validate_document` runs before storage construction in every caller.
     let start_line = section.start_line as u32;
     let end_line = section.end_line as u32;
@@ -1873,8 +1955,7 @@ fn add_section(
     doc.add_text(fields.body, &section.text);
     doc.add_u64(fields.start_line, start_line as u64);
     doc.add_u64(fields.end_line, end_line as u64);
-    writer.add_document(doc)?;
-    Ok(())
+    doc
 }
 
 fn required_text(doc: &TantivyDocument, field: Field, name: &str) -> Result<String, EngineError> {
@@ -4295,6 +4376,61 @@ mod tests {
             assert_eq!(work.fallback_dispatches, usize::from(!forward));
         });
         assert!(engine.poisoned.lock().is_none());
+    }
+
+    #[test]
+    fn committed_search_reuses_pipeline_and_keeps_its_pinned_generation() {
+        let mut accepted = document(strict_section("accepted", "needle retrieval"));
+        let mut other_section = strict_section("accepted", "needle retrieval extra");
+        other_section.section_id = "accepted#other".into();
+        accepted.sections.push(other_section);
+        let mut rejected = document(strict_section("rejected", "needle retrieval"));
+        rejected.document_type = "Decision".into();
+        let mut engine = Engine::new(vec![accepted, rejected]).unwrap();
+        let pinned = engine.reader.searcher();
+        let mut cases = Vec::new();
+        for mode in ["any", "all"] {
+            for query in ["needle retrieval", "needle retr", "needle rexrieval"] {
+                let mut options = search_options(&["body"], mode);
+                options.fuzzy = Some(Either::B(0.2));
+                options.limit = Some(1.0);
+                options.snippet_length = Some(12.0);
+                let mut filter = where_filter();
+                filter.types = Some(vec!["Note".into()]);
+                options.where_filter = Some(filter);
+                let expected = engine.search(query, Some(options.clone())).unwrap();
+                assert_eq!(expected.len(), 1);
+                for view in [engine.forward_fields.as_ref(), None] {
+                    reset_search_work();
+                    let actual = search_committed(
+                        &pinned,
+                        &engine.fields,
+                        view,
+                        query,
+                        Some(options.clone()),
+                    )
+                    .unwrap();
+                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                    SEARCH_WORK.with(|work| {
+                        assert_eq!(
+                            work.borrow().fallback_dispatches,
+                            usize::from(view.is_none())
+                        );
+                    });
+                }
+                cases.push((query, options, format!("{expected:?}")));
+            }
+        }
+        engine
+            .ingest(document(strict_section("accepted", "replacement")))
+            .unwrap();
+        for (query, options, expected) in cases {
+            let actual =
+                search_committed(&pinned, &engine.fields, None, query, Some(options.clone()))
+                    .unwrap();
+            assert_eq!(format!("{actual:?}"), expected);
+            assert!(engine.search(query, Some(options)).unwrap().is_empty());
+        }
     }
 
     #[test]
