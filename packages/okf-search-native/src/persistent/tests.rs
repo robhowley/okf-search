@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "rebuild_tests.rs"]
+mod rebuild;
 use std::fs;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -423,7 +426,7 @@ fn missing_initialization_invalid_input_and_schema_are_rejected_without_republis
     root::publish_current(wrong.path(), &name).unwrap();
     assert!(matches!(
         PersistentReader::open(wrong.path()),
-        Err(PersistentError::Invalid(_))
+        Err(PersistentError::RebuildRequired(_))
     ));
 }
 

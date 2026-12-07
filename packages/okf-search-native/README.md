@@ -223,6 +223,54 @@ logical Markdown paths. Existing `openOkf`, `save` and `/prepared` behavior stay
 unchanged. See the [persistent API](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#shared-persistent-index)
 for commit states, lifetime, errors, byte accounting and local-filesystem limits.
 
+### Replace or recover the live corpus
+
+Supply the complete replacement from sources you own. The library does not
+watch files, scan a source directory or choose when to rebuild:
+
+```js
+const rebuilt = await writer.rebuild([
+  { path: "notes/one.md", markdown: "---\ntype: note\n---\nUpdated memory safety.\n" },
+]);
+if (rebuilt.retirementError) console.warn(rebuilt.retirementError);
+await readerA.refresh(); // other readers keep their old complete view
+const cleanup = await writer.reclaimRetired();
+// If cleanup.retained > 0, refresh/close old readers in every process,
+// fix any filesystem errors, then explicitly retry reclaimRetired().
+```
+
+Rebuild replaces, rather than merges, the corpus. Earlier queued writes complete
+first; later queued writes use the replacement. `close()` drains accepted work
+and rejects new work. Before publication, a known rebuild failure leaves the old
+target live. A resolved rebuild is published even with `retirementError`; do not
+retry it as unapplied. Reclamation never removes the current directory or one
+leased by an old reader. Retained directories are safe to leave and retry later.
+
+On restart after a local process interruption, reopen the writer and inspect
+inventory. For `ERR_OKF_COMMIT_UNCERTAIN`, stop using the writer, close/reopen and
+inspect `CURRENT` plus inventory IDs/fingerprints before explicitly retrying.
+Never assume rollback or silently replay. If an incompatible or corrupt published
+root reports `ERR_OKF_REBUILD_REQUIRED`, close the writer if present, then recover:
+
+```js
+import { rebuildPersistentIndex } from "okf-search-native";
+
+// sourceInputs is the complete raw Markdown corpus supplied by your application.
+const recovered = await rebuildPersistentIndex(indexPath, sourceInputs);
+try {
+  // recovered is an open writer; readers refresh independently.
+  console.log(await recovered.reclaimRetired());
+} finally {
+  await recovered.close();
+}
+```
+
+Recovery requires an existing `CURRENT` entry, even if malformed, and does not
+read the broken target's contents or search old indexes. A missing index uses
+`createPersistentIndex`. Reader open never mutates or repairs an index. These
+guarantees cover local process interruption, not power loss or network
+filesystems. RAM, `/prepared` and portable snapshot behavior stays unchanged.
+
 ## Check documents and handle failures
 
 Documents with valid OKF metadata are **strict**. Some metadata problems make

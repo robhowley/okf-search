@@ -295,7 +295,7 @@ fn storage_reports_invalid_component_instead_of_a_partial_sum() {
     fs::create_dir(&path).unwrap();
     assert!(matches!(
         view.storage_bytes(),
-        Err(PersistentError::Invalid(_))
+        Err(PersistentError::RebuildRequired(_))
     ));
     fs::remove_dir(path).unwrap();
     writer.close().unwrap();

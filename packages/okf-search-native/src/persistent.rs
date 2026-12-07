@@ -1,4 +1,4 @@
-//! Opt-in local-filesystem core, deliberately not exported to Node yet.
+//! Opt-in local-filesystem persistent index core.
 //!
 //! A writer owns the root lock before resolving CURRENT. Batches are synchronous,
 //! preflight all touched ownership against one committed view, then stage and
@@ -14,8 +14,9 @@
 //! commit error invalidates it and reports uncertainty: reopen and reconcile the
 //! touched documents/fingerprints before retrying. A successful commit remains
 //! success even if refreshing the writer's view fails (the writer then requires
-//! reopen). Close never commits. No abandoned directory reclamation is attempted.
-#![allow(dead_code)] // Internal phase-1 API, consumer handles arrive separately.
+//! reopen). Close never commits. Rebuild publishes a fresh complete target, and
+//! explicit reclamation retries abandoned/retired targets under the writer lock.
+#![allow(dead_code)]
 
 use super::persistent_root as root;
 use super::*;
@@ -38,19 +39,57 @@ pub(crate) enum PersistentError {
     #[error("persistent index is not initialized")]
     NotInitialized,
     #[error(transparent)]
-    Tantivy(#[from] tantivy::TantivyError),
+    Tantivy(tantivy::TantivyError),
     #[error("writer must be reopened: {0}")]
     Unusable(String),
-    #[error("commit outcome uncertain, reopen and reconcile touched documents: {0}")]
+    #[error(
+        "publication outcome uncertain, reopen and inspect CURRENT and inventory before retrying: {0}"
+    )]
     Uncertain(String),
+    #[error(
+        "persistent index requires rebuild from source documents (use recover/rebuildPersistentIndex): {0}"
+    )]
+    RebuildRequired(String),
 }
 
 type Result<T> = std::result::Result<T, PersistentError>;
 
+impl From<tantivy::TantivyError> for PersistentError {
+    fn from(error: tantivy::TantivyError) -> Self {
+        use tantivy::TantivyError::*;
+        use tantivy::directory::error::{OpenDirectoryError, OpenReadError};
+        let corrupt = match &error {
+            DataCorruption(_) | IncompatibleIndex(_) | SchemaError(_) | DeserializeError(_) => true,
+            OpenReadError(
+                OpenReadError::FileDoesNotExist(_) | OpenReadError::IncompatibleIndex(_),
+            ) => true,
+            OpenReadError(OpenReadError::IoError { io_error, .. }) | IoError(io_error) => {
+                matches!(
+                    io_error.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::IsADirectory
+                        | std::io::ErrorKind::NotADirectory
+                )
+            }
+            OpenDirectoryError(
+                OpenDirectoryError::DoesNotExist(_) | OpenDirectoryError::NotADirectory(_),
+            ) => true,
+            _ => false,
+        };
+        if corrupt {
+            Self::RebuildRequired(error.to_string())
+        } else {
+            Self::Tantivy(error)
+        }
+    }
+}
+
 impl From<EngineError> for PersistentError {
     fn from(error: EngineError) -> Self {
         match error {
-            EngineError::Tantivy(error) => Self::Tantivy(error),
+            EngineError::Tantivy(error) => error.into(),
             error => Self::Invalid(error.to_string()),
         }
     }
@@ -82,12 +121,11 @@ fn persistent_schema() -> (Schema, PersistentFields) {
 }
 
 fn open_index(path: &Path) -> Result<(Index, PersistentFields)> {
-    let directory =
-        MmapDirectory::open(path).map_err(|error| PersistentError::Invalid(error.to_string()))?;
+    let directory = MmapDirectory::open(path).map_err(tantivy::TantivyError::from)?;
     let index = Index::open(directory)?;
     let (schema, fields) = persistent_schema();
     if index.schema() != schema {
-        return Err(PersistentError::Invalid(
+        return Err(PersistentError::RebuildRequired(
             "incompatible persistent schema".into(),
         ));
     }
@@ -124,8 +162,23 @@ pub(crate) struct CommitOutcome {
     pub(crate) refresh_error: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct RebuildOutcome {
+    pub(crate) opstamp: u64,
+    pub(crate) retirement_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ReclaimOutcome {
+    pub(crate) removed: u32,
+    pub(crate) retained: u32,
+}
+
 pub(crate) struct PersistentWriter {
     writer: Option<IndexWriter>,
+    root: PathBuf,
+    lock: Option<Arc<root::WriterGuard>>,
+    target_release: Arc<root::WriterRelease>,
     reader: PersistentReader,
     fields: PersistentFields,
     release: Arc<root::WriterRelease>,
@@ -138,20 +191,50 @@ pub(crate) struct PersistentWriter {
 }
 
 impl PersistentWriter {
-    /// Explicit initialization. Failed builds stay unpublished and are retained
-    /// for phase-3 cleanup. Existing roots are never silently replaced.
+    /// Explicit initialization. Failed builds stay unpublished until explicit
+    /// reclamation. Existing roots are never silently replaced.
     pub(crate) fn create(root_path: &Path, documents: Vec<WriteDocument>) -> Result<Self> {
         let root_path = &std::path::absolute(root_path)?;
         let lock = Arc::new(root::lock_writer(root_path)?);
-        let release = Arc::clone(&lock.release);
         if root::read_current(root_path)?.is_some() {
             return Err(PersistentError::Invalid("already initialized".into()));
         }
+        let (candidate, _) = Self::build_target(root_path, documents, lock)?;
+        root::publish_current(root_path, &candidate.reader.view().directory)?;
+        Ok(candidate)
+    }
+
+    /// Repair requires a published entry, but never parses its broken contents
+    /// or opens the old target. Missing indexes must use create.
+    pub(crate) fn recover(root_path: &Path, documents: Vec<WriteDocument>) -> Result<Self> {
+        let root_path = &std::path::absolute(root_path)?;
+        match std::fs::symlink_metadata(root_path.join("CURRENT")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PersistentError::NotInitialized);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let lock = Arc::new(root::lock_writer(root_path)?);
+        // Recheck after acquiring exclusivity. No read of malformed metadata.
+        std::fs::symlink_metadata(root_path.join("CURRENT"))?;
+        let (candidate, _) = Self::build_target(root_path, documents, lock)?;
+        root::publish_current(root_path, &candidate.reader.view().directory)?;
+        Ok(candidate)
+    }
+
+    fn build_target(
+        root_path: &Path,
+        documents: Vec<WriteDocument>,
+        lock: Arc<root::WriterGuard>,
+    ) -> Result<(Self, u64)> {
         validate_inputs(documents.iter())?;
+        let release = Arc::clone(&lock.release);
         let name = root::allocate_index(root_path)?;
         let path = root::index_path(root_path, &name);
         let (schema, fields) = persistent_schema();
-        let directory = WriterDirectory::new(&path, lock)?;
+        let directory = WriterDirectory::new(&path, Arc::clone(&lock))?;
+        let target_release = Arc::clone(&directory.guard.release);
         #[cfg(test)]
         let gate = Arc::clone(&directory.gate);
         #[cfg(test)]
@@ -162,15 +245,57 @@ impl PersistentWriter {
         for document in &documents {
             stage_document(&writer, &fields, document)?;
         }
-        writer.commit()?;
-        // Build the complete leased view before publication. No fallible work
-        // follows publish_current, so confirmed initialization stays success.
-        let lease = super::persistence::open_regular(&path.join("LEASE"))?;
+        let opstamp = writer.commit()?;
+        #[cfg(test)]
+        root::test_pause(root_path, "build");
+        // Validate a complete leased view before publication without scanning
+        // the active corpus or creating a heap forward table.
+        let lease = root::open_regular(&path.join("LEASE"))?;
         fs4::fs_std::FileExt::lock_shared(&lease)?;
         let reader = PersistentReader::from_target(root_path, name.clone(), &path, lease)?;
-        root::publish_current(root_path, &name)?;
+        Ok((
+            Self {
+                writer: Some(writer),
+                root: root_path.to_owned(),
+                lock: Some(lock),
+                target_release,
+                reader,
+                fields,
+                release,
+                #[cfg(test)]
+                fail_write,
+                #[cfg(test)]
+                gate,
+                #[cfg(test)]
+                fault: None,
+            },
+            opstamp,
+        ))
+    }
+
+    pub(crate) fn open(root_path: &Path) -> Result<Self> {
+        let root_path = &std::path::absolute(root_path)?;
+        let lock = Arc::new(root::lock_writer(root_path)?);
+        let release = Arc::clone(&lock.release);
+        let reader = PersistentReader::open(root_path)?;
+        let view = reader.view();
+        let fields = view.fields.clone();
+        let path = root::index_path(root_path, &view.directory);
+        let directory = WriterDirectory::new(&path, Arc::clone(&lock))?;
+        let target_release = Arc::clone(&directory.guard.release);
+        #[cfg(test)]
+        let gate = Arc::clone(&directory.gate);
+        #[cfg(test)]
+        let fail_write = Arc::clone(&directory.fail_write);
+        // Reader views use independent directories and never retain writer ownership.
+        let index = Index::open(directory)?;
+        index.tokenizers().register(TOKENIZER, analyzer());
+        let writer = index.writer(WRITER_HEAP_BYTES)?;
         Ok(Self {
             writer: Some(writer),
+            root: root_path.to_owned(),
+            lock: Some(lock),
+            target_release,
             reader,
             fields,
             release,
@@ -183,35 +308,31 @@ impl PersistentWriter {
         })
     }
 
-    pub(crate) fn open(root_path: &Path) -> Result<Self> {
-        let root_path = &std::path::absolute(root_path)?;
-        let lock = Arc::new(root::lock_writer(root_path)?);
-        let release = Arc::clone(&lock.release);
-        let reader = PersistentReader::open(root_path)?;
-        let view = reader.view();
-        let fields = view.fields.clone();
-        let path = root::index_path(root_path, &view.directory);
-        let directory = WriterDirectory::new(&path, lock)?;
-        #[cfg(test)]
-        let gate = Arc::clone(&directory.gate);
-        #[cfg(test)]
-        let fail_write = Arc::clone(&directory.fail_write);
-        // Reader views use independent directories and never retain writer ownership.
-        let index = Index::open(directory)?;
-        index.tokenizers().register(TOKENIZER, analyzer());
-        let writer = index.writer(WRITER_HEAP_BYTES)?;
-        Ok(Self {
-            writer: Some(writer),
-            reader,
-            fields,
-            release,
-            #[cfg(test)]
-            fail_write,
-            #[cfg(test)]
-            gate,
-            #[cfg(test)]
-            fault: None,
+    pub(crate) fn rebuild(&mut self, documents: Vec<WriteDocument>) -> Result<RebuildOutcome> {
+        if self.writer.is_none() {
+            return Err(PersistentError::Unusable("reopen before rebuilding".into()));
+        }
+        let (candidate, opstamp) = Self::build_target(
+            &self.root,
+            documents,
+            Arc::clone(self.lock.as_ref().unwrap()),
+        )?;
+        // Local rename failure means no switch; preserve the old writer. On
+        // success install the validated writer before any fallible drain.
+        root::publish_current(&self.root, &candidate.reader.view().directory)?;
+        let mut retired = std::mem::replace(self, candidate);
+        let retirement_error = retired.drain().err().map(|error| error.to_string());
+        Ok(RebuildOutcome {
+            opstamp,
+            retirement_error,
         })
+    }
+
+    pub(crate) fn reclaim_retired(&mut self) -> Result<ReclaimOutcome> {
+        let lock = self.lock.as_ref().ok_or_else(|| {
+            PersistentError::Unusable("reopen before reclaiming retired indexes".into())
+        })?;
+        root::reclaim_retired(&self.root, lock)
     }
 
     pub(crate) fn view(&self) -> Arc<PersistentView> {
@@ -346,13 +467,20 @@ impl PersistentWriter {
     // Drain the original updater, never rollback into a replacement. If joining
     // fails early, its Directory clones still pin the root lock and target lease.
     fn drain(&mut self) -> Result<()> {
-        if let Some(writer) = self.writer.take() {
-            writer.wait_merging_threads()?;
-            // Tantivy can finish its merge future before dropping the updater
-            // task closure. Successful close waits for those directory owners too.
-            self.release.wait();
-        }
-        Ok(())
+        let result = if let Some(writer) = self.writer.take() {
+            let result = writer.wait_merging_threads().map_err(PersistentError::from);
+            if result.is_ok() {
+                // Wait for this target, not the shared root guard. A replacement
+                // may own that guard. Failed joins leave directory clones pinning
+                // both the old lease and root lock until they exit.
+                self.target_release.wait();
+            }
+            result
+        } else {
+            Ok(())
+        };
+        self.lock.take();
+        result
     }
 
     /// Finishes pending work without publishing staged additions or deletions.
@@ -440,23 +568,39 @@ fn stage_document(
 #[derive(Clone, Debug)]
 struct WriterDirectory {
     inner: MmapDirectory,
-    _lease: Arc<File>,
-    _lock: Arc<root::WriterGuard>,
+    guard: Arc<WriterTargetGuard>,
     #[cfg(test)]
     gate: Arc<std::sync::Mutex<Option<tests::PublicationGate>>>,
     #[cfg(test)]
     fail_write: Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[derive(Debug)]
+struct WriterTargetGuard {
+    lease: Option<File>,
+    lock: Option<Arc<root::WriterGuard>>,
+    release: Arc<root::WriterRelease>,
+}
+
+impl Drop for WriterTargetGuard {
+    fn drop(&mut self) {
+        self.lease.take();
+        self.lock.take();
+        self.release.signal();
+    }
+}
+
 impl WriterDirectory {
     fn new(path: &Path, lock: Arc<root::WriterGuard>) -> Result<Self> {
-        let lease = super::persistence::open_regular(&path.join("LEASE"))?;
+        let lease = root::open_regular(&path.join("LEASE"))?;
         fs4::fs_std::FileExt::lock_shared(&lease)?;
         Ok(Self {
-            inner: MmapDirectory::open(path)
-                .map_err(|error| PersistentError::Invalid(error.to_string()))?,
-            _lease: Arc::new(lease),
-            _lock: lock,
+            inner: MmapDirectory::open(path).map_err(tantivy::TantivyError::from)?,
+            guard: Arc::new(WriterTargetGuard {
+                lease: Some(lease),
+                lock: Some(lock),
+                release: Arc::default(),
+            }),
             #[cfg(test)]
             gate: Arc::default(),
             #[cfg(test)]

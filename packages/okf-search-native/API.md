@@ -220,7 +220,7 @@ try {
 
 ### Open and lifetime
 
-All three factories take `indexPath: string` and return a promise. It is a
+The create/open factories take `indexPath: string` and return a promise. It is a
 filesystem directory path, with no options object, source directory, hidden
 Markdown scan, or fallback rebuild. Relative paths resolve at open time; later
 working-directory changes do not redirect refresh. Document paths inside batches
@@ -238,7 +238,8 @@ and snapshot handles. Opening and refreshing do not materialize a corpus-sized
 JavaScript inventory or read Markdown files.
 
 Explicitly close both kinds of handle. Writer operations execute in invocation
-order. Inputs are copied when `applyBatch` is called and validated before
+order, including batches, rebuilds and reclamation. Inputs are copied when
+`applyBatch` or `rebuild` is called and validated before
 staging; later caller mutation cannot change accepted work. `close(): Promise<void>` fences new work,
 drains earlier accepted operations even after rejection, releases ownership, and
 never implicitly commits. Repeated close is harmless. Operations after close
@@ -273,14 +274,66 @@ Degraded but indexable input is accepted, as in RAM mode.
   reconcile touched IDs and fingerprints before retrying; do not assume rollback.
 
 `OkfPersistentError` and its separate `OkfPersistentErrorCode` expose
-`ERR_OKF_COMMIT_UNCERTAIN`, `ERR_OKF_WRITER_UNUSABLE` and
-`ERR_OKF_HANDLE_CLOSED`. Existing `OkfErrorCode`
+`ERR_OKF_COMMIT_UNCERTAIN`, `ERR_OKF_WRITER_UNUSABLE`,
+`ERR_OKF_HANDLE_CLOSED` and `ERR_OKF_REBUILD_REQUIRED`. Existing `OkfErrorCode`
 and snapshot storage unions are unchanged. Other persistent failures reuse
 `OkfError`: `ERR_OKF_READ` for missing/unreadable opens,
-`ERR_OKF_CACHE_INVALID` for invalid format, cursor or ownership,
+`ERR_OKF_CACHE_INVALID` for invalid cursor or ownership,
 `ERR_OKF_CACHE_BUSY` for writer contention, `ERR_OKF_WRITE` for write I/O,
-and `ERR_OKF_FIELD` or `ERR_OKF_PARSE` for raw input. Unsupported format versions are rejected, never
-silently rebuilt. Invalid search options remain `TypeError`.
+and `ERR_OKF_FIELD` or `ERR_OKF_PARSE` for raw input. Detected incompatible or
+corrupt published live state reports `ERR_OKF_REBUILD_REQUIRED` with an explicit
+recovery action. Missing initialization, permissions and contention are not
+rebuild-required errors. Opening does not perform a full integrity scan or
+silently rebuild. Invalid search options remain `TypeError`.
+
+### Replace, recover and reclaim
+
+```ts
+writer.rebuild(inputs: readonly OkfDocumentInput[]): Promise<OkfPersistentRebuild>
+// Rebuild: { opstamp: string, retirementError?: string }
+writer.reclaimRetired(): Promise<OkfPersistentReclaim>
+// Reclaim: { removed: number, retained: number }
+rebuildPersistentIndex(indexPath: string, inputs: readonly OkfDocumentInput[]): Promise<OkfPersistentWriter>
+```
+
+`rebuild` replaces the entire corpus with consumer-supplied source documents;
+`[]` publishes an empty corpus. The consumer owns those sources and decides
+when replacement is needed. There is no watcher, source-directory scan or
+automatic repair. Writes queued before rebuild complete first but are not
+merged into its replacement; writes queued afterward target the replacement.
+Close fences new operations and drains accepted work in the same order.
+
+A known failure before publication leaves the old target published. Once
+publication is confirmed, rebuild resolves with a decimal-string `opstamp`.
+`retirementError` means the replacement is published but retiring the old target
+needs attention. Do not replay the rebuild as an unapplied operation. Old
+readers keep search, lookup, inventory, logical stats and cursors on their
+pinned view until a successful refresh; refresh invalidates their old cursors.
+Failed refresh preserves their old usable view.
+
+`rebuildPersistentIndex` is the explicit remedy when a writer cannot open a
+published but malformed, incompatible or corrupt root. Close any writer first.
+It requires an existing `CURRENT` entry, replaces from supplied sources without
+reading the broken target's contents, and returns the new open writer. It does
+not search old directories for a candidate. For a missing index use
+`createPersistentIndex`, not recovery. Reader open never initializes, repairs or
+mutates an index. Recovery does not change portable snapshots or their APIs.
+
+After a local process interruption, restart by opening the writer and inspecting
+the published inventory. If rebuild or batch outcome is uncertain
+(`ERR_OKF_COMMIT_UNCERTAIN`), stop using that writer, close/reopen, inspect
+`CURRENT` and reconcile inventory IDs/fingerprints against intended sources
+before an explicit retry. Never silently replay or assume rollback. If ordinary
+open reports `ERR_OKF_REBUILD_REQUIRED`, explicitly recover from sources instead.
+
+Reclamation is explicit and runs under writer ownership. It removes only
+non-current directories with no active lease, including abandoned builds.
+`removed` counts removed directories; `retained` counts directories kept because
+a reader still leases them or a platform/filesystem error prevented deletion.
+Busy readers are not a failed publication. Refresh or close old readers in
+every process, resolve filesystem errors, then explicitly call `reclaimRetired`
+again. Opening or refreshing does not schedule a cleanup retry. The current
+published directory is never reclaimed.
 
 ### Inventory, fingerprints and statistics
 
@@ -325,7 +378,9 @@ atomic measurement of disk usage.
 Use supported local filesystems. Process-crash recovery does not establish
 power-loss durability or network-filesystem safety. Do not edit index internals,
 copy a changing directory as a backup, or delete lock/lease files under live
-handles. Online replacement and reclamation are not part of this API.
+handles. Stop/restart guarantees cover local process interruption, not power
+loss or network filesystems. Rebuild and reclamation do not change the RAM,
+`/prepared` or portable snapshot contracts.
 
 ## Persistence
 

@@ -27,6 +27,9 @@ export declare class NativeOkfSearch {
 
 export declare class PersistentBridge {
   static openPersistentWriterRaw(path: string, create: boolean): Promise<unknown>
+  static recoverPersistentWriterRaw(path: string, inputs: Array<object>): Promise<unknown>
+  static rebuildPersistentWriterRaw(handle: unknown, inputs: Array<object>): Promise<unknown>
+  static reclaimPersistentRetiredRaw(handle: unknown): Promise<unknown>
   static openPersistentReaderRaw(path: string): Promise<unknown>
   static applyPersistentBatchRaw(handle: unknown, operations: Array<object>): Promise<unknown>
   static closePersistentWriterRaw(handle: unknown): Promise<void>

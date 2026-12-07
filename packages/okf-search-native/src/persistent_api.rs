@@ -82,6 +82,7 @@ fn project_error(error: PersistentError, path: &str, writing: bool) -> Preparati
         PersistentError::WriterBusy => "ERR_OKF_CACHE_BUSY",
         PersistentError::NotInitialized => "ERR_OKF_READ",
         PersistentError::Invalid(_) => "ERR_OKF_CACHE_INVALID",
+        PersistentError::RebuildRequired(_) => "ERR_OKF_REBUILD_REQUIRED",
         PersistentError::Unusable(_) => "ERR_OKF_WRITER_UNUSABLE",
         PersistentError::Uncertain(_) => "ERR_OKF_COMMIT_UNCERTAIN",
         PersistentError::Io(_) | PersistentError::Tantivy(_) if writing => "ERR_OKF_WRITE",
@@ -118,21 +119,8 @@ fn prepare_operations(
     operations
         .into_iter()
         .map(|operation| match operation {
-            RawOperation::Upsert(path, markdown) => {
-                let identity = raw_api::identity(path)?;
-                let markdown = raw_api::decode(&markdown, "ERR_OKF_PARSE", &identity.path, None)?;
-                // Version 1: SHA-256 of the exact accepted UTF-8 source, not the
-                // normalized path, parsed YAML, projected fields, or sections.
-                let fingerprint = format!("sha256:{:x}", Sha256::digest(markdown.as_bytes()));
-                let entry = preparation::prepare_normalized(identity, &markdown)?;
-                let document = entry
-                    .into_document()
-                    .map_err(|e| PreparationError::caused("ERR_OKF_FIELD", "<input>", e))?;
-                Ok(BatchOperation::Upsert(Box::new(WriteDocument {
-                    document,
-                    fingerprint,
-                })))
-            }
+            RawOperation::Upsert(path, markdown) => prepare_document(path, markdown)
+                .map(|document| BatchOperation::Upsert(Box::new(document))),
             RawOperation::Remove(id) => Ok(BatchOperation::Remove(raw_api::decode(
                 &id,
                 "ERR_OKF_FIELD",
@@ -141,6 +129,38 @@ fn prepare_operations(
             )?)),
         })
         .collect()
+}
+
+fn prepare_document(
+    path: Utf16String,
+    markdown: Utf16String,
+) -> std::result::Result<WriteDocument, PreparationError> {
+    let identity = raw_api::identity(path)?;
+    let markdown = raw_api::decode(&markdown, "ERR_OKF_PARSE", &identity.path, None)?;
+    // Version 1: SHA-256 of the exact accepted UTF-8 source, not the
+    // normalized path, parsed YAML, projected fields, or sections.
+    let fingerprint = format!("sha256:{:x}", Sha256::digest(markdown.as_bytes()));
+    let entry = preparation::prepare_normalized(identity, &markdown)?;
+    let document = entry
+        .into_document()
+        .map_err(|e| PreparationError::caused("ERR_OKF_FIELD", "<input>", e))?;
+    Ok(WriteDocument {
+        document,
+        fingerprint,
+    })
+}
+
+fn prepare_documents(
+    inputs: Vec<(Utf16String, Utf16String)>,
+) -> std::result::Result<Vec<WriteDocument>, PreparationError> {
+    inputs
+        .into_iter()
+        .map(|(path, markdown)| prepare_document(path, markdown))
+        .collect()
+}
+
+fn snapshot_documents(inputs: Vec<Object<'_>>) -> Result<Vec<(Utf16String, Utf16String)>> {
+    inputs.into_iter().map(raw_api::snapshot).collect()
 }
 
 enum Action {
@@ -153,6 +173,13 @@ enum Action {
         path: String,
         root: PathBuf,
     },
+    Recover {
+        path: String,
+        root: PathBuf,
+        inputs: Vec<(Utf16String, Utf16String)>,
+    },
+    Rebuild(Arc<WriterHandle>, Vec<(Utf16String, Utf16String)>),
+    Reclaim(Arc<WriterHandle>),
     Apply(Arc<WriterHandle>, Vec<RawOperation>),
     CloseWriter(Arc<WriterHandle>),
     Refresh(Arc<ReaderHandle>),
@@ -165,6 +192,14 @@ pub enum TaskOutput {
     Commit {
         opstamp: String,
         refresh_error: Option<String>,
+    },
+    Rebuild {
+        opstamp: String,
+        retirement_error: Option<String>,
+    },
+    Reclaim {
+        removed: u32,
+        retained: u32,
     },
     Done,
 }
@@ -204,6 +239,38 @@ impl Task for PersistentTask {
                         path,
                         writer: Mutex::new(Some(writer)),
                     })))
+                }
+                Action::Recover { path, root, inputs } => {
+                    let documents = prepare_documents(inputs)?;
+                    let writer = PersistentWriter::recover(&root, documents)
+                        .map_err(|e| project_error(e, &path, true))?;
+                    Ok(TaskOutput::Writer(Arc::new(WriterHandle {
+                        path,
+                        writer: Mutex::new(Some(writer)),
+                    })))
+                }
+                Action::Rebuild(handle, inputs) => {
+                    let documents = prepare_documents(inputs)?;
+                    let mut writer = handle.writer.lock();
+                    let writer = writer.as_mut().ok_or_else(|| closed(&handle.path))?;
+                    let outcome = writer
+                        .rebuild(documents)
+                        .map_err(|e| project_error(e, &handle.path, true))?;
+                    Ok(TaskOutput::Rebuild {
+                        opstamp: outcome.opstamp.to_string(),
+                        retirement_error: outcome.retirement_error,
+                    })
+                }
+                Action::Reclaim(handle) => {
+                    let mut writer = handle.writer.lock();
+                    let writer = writer.as_mut().ok_or_else(|| closed(&handle.path))?;
+                    let outcome = writer
+                        .reclaim_retired()
+                        .map_err(|e| project_error(e, &handle.path, true))?;
+                    Ok(TaskOutput::Reclaim {
+                        removed: outcome.removed,
+                        retained: outcome.retained,
+                    })
                 }
                 Action::OpenReader { path, root } => {
                     let reader = PersistentReader::open(&root)
@@ -274,6 +341,23 @@ impl Task for PersistentTask {
                 }
                 Ok(Either4::C(value))
             }
+            TaskOutput::Rebuild {
+                opstamp,
+                retirement_error,
+            } => {
+                let mut value = Object::new(&env)?;
+                value.set("opstamp", opstamp)?;
+                if let Some(warning) = retirement_error {
+                    value.set("retirementError", warning)?;
+                }
+                Ok(Either4::C(value))
+            }
+            TaskOutput::Reclaim { removed, retained } => {
+                let mut value = Object::new(&env)?;
+                value.set("removed", removed)?;
+                value.set("retained", retained)?;
+                Ok(Either4::C(value))
+            }
             TaskOutput::Done => Ok(Either4::D(())),
         }
     }
@@ -307,6 +391,48 @@ impl PersistentBridge {
             root,
             create,
         }))
+    }
+
+    #[napi(
+        js_name = "recoverPersistentWriterRaw",
+        ts_return_type = "Promise<unknown>"
+    )]
+    pub fn recover_persistent_writer_raw(
+        env: Env,
+        path: Utf16String,
+        inputs: Vec<Object<'_>>,
+    ) -> Result<AsyncTask<PersistentTask>> {
+        let path = crate::persistence::path(&path, "indexPath")
+            .map_err(|e| raw_api::preparation_error(&env, e))?;
+        let root = std::path::absolute(&path)
+            .map_err(|e| raw_api::preparation_error(&env, project_error(e.into(), &path, true)))?;
+        let inputs = snapshot_documents(inputs)?;
+        Ok(PersistentTask::new(Action::Recover { path, root, inputs }))
+    }
+
+    #[napi(
+        js_name = "rebuildPersistentWriterRaw",
+        ts_return_type = "Promise<unknown>"
+    )]
+    pub fn rebuild_persistent_writer_raw(
+        #[napi(ts_arg_type = "unknown")] handle: &External<Arc<WriterHandle>>,
+        inputs: Vec<Object<'_>>,
+    ) -> Result<AsyncTask<PersistentTask>> {
+        let inputs = snapshot_documents(inputs)?;
+        Ok(PersistentTask::new(Action::Rebuild(
+            Arc::clone(handle),
+            inputs,
+        )))
+    }
+
+    #[napi(
+        js_name = "reclaimPersistentRetiredRaw",
+        ts_return_type = "Promise<unknown>"
+    )]
+    pub fn reclaim_persistent_retired_raw(
+        #[napi(ts_arg_type = "unknown")] handle: &External<Arc<WriterHandle>>,
+    ) -> AsyncTask<PersistentTask> {
+        PersistentTask::new(Action::Reclaim(Arc::clone(handle)))
     }
 
     #[napi(
@@ -522,7 +648,7 @@ mod tests {
         fs::create_dir(&component).unwrap();
         drop(candidate_view);
         let error = handle.install(candidate).unwrap_err();
-        assert_eq!(error.code, "ERR_OKF_CACHE_INVALID");
+        assert_eq!(error.code, "ERR_OKF_REBUILD_REQUIRED");
         assert!(
             rejected.upgrade().is_none(),
             "rejected view and its lease must be released"

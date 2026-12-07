@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
@@ -77,7 +77,7 @@ test("failed refresh keeps search, inventory, cursors, logical stats and bytes t
 test("persistent constructors are exported by ESM and CommonJS, not required on prepared", async (t) => {
   const require = createRequire(import.meta.url);
   const cjs = require("okf-search-native");
-  for (const name of ["createPersistentIndex", "openPersistentWriter", "openPersistentReader"]) {
+  for (const name of ["createPersistentIndex", "openPersistentWriter", "openPersistentReader", "rebuildPersistentIndex"]) {
     assert.equal(typeof api[name], "function");
     assert.equal(typeof cjs[name], "function");
   }
@@ -294,4 +294,167 @@ test("independent child reader opens with and without a live writer", { timeout:
       }
     }
   }
+});
+
+
+test("rebuild replaces the corpus in writer invocation order and close drains later writes", async (t) => {
+  const { indexPath, writer, reader } = await fixture(t);
+  const before = writer.applyBatch([upsert(doc("before.md", "discarded"))]);
+  const input = doc("replacement.md", "replacementneedle");
+  const expected = fingerprint(input);
+  const inputs = [input];
+  const rebuilt = writer.rebuild(inputs);
+  input.markdown = doc("ignored.md", "mutated").markdown;
+  inputs.length = 0;
+  const after = writer.applyBatch([upsert(doc("after.md", "afterneedle"))]);
+  const closed = writer.close();
+  const [, result] = await Promise.all([before, rebuilt, after, closed]);
+  assert.match(result.opstamp, /^\d+$/);
+  assert.equal(BigInt(result.opstamp).toString(), result.opstamp);
+  assert.equal(result.retirementError, undefined);
+  const handle = await reader();
+  assert.equal(handle.lookup("before"), null);
+  assert.equal(handle.lookup("replacement").fingerprint, expected);
+  assert.equal(handle.search("afterneedle").length, 1);
+  assert.equal(handle.stats().logical.documents.total, 2);
+  const reopened = await api.openPersistentWriter(indexPath);
+  try {
+    assert.deepEqual(await reopened.reclaimRetired(), { removed: 1, retained: 0 });
+  } finally {
+    await reopened.close();
+  }
+  await assert.rejects(writer.rebuild([]), { code: "ERR_OKF_HANDLE_CLOSED" });
+  await assert.rejects(writer.reclaimRetired(), { code: "ERR_OKF_HANDLE_CLOSED" });
+});
+
+test("failed replacement leaves the old target published and the writer usable", async (t) => {
+  const { indexPath, writer, reader } = await fixture(t);
+  await writer.applyBatch([upsert(doc("kept.md", "oldneedle"))]);
+  const currentPath = join(indexPath, "CURRENT");
+  const current = await readFile(currentPath, "utf8");
+  await assert.rejects(writer.rebuild([
+    doc("replacement.md", "mustnotpublish"),
+    doc("invalid.md", "bad", "status: stable"),
+  ]));
+  assert.equal(await readFile(currentPath, "utf8"), current);
+  const handle = await reader();
+  assert.equal(handle.search("oldneedle").length, 1);
+  assert.equal(handle.lookup("replacement"), null);
+  await writer.applyBatch([upsert(doc("later.md", "accepted"))]);
+  await handle.refresh();
+  assert.equal(handle.lookup("later").documentId, "later");
+});
+
+test("rebuild pins old views and cursors; reclaim retries leases held by an independent process", { timeout: 120_000 }, async (t) => {
+  const { indexPath, writer, reader } = await fixture(t);
+  const original = doc("child.md", "independentneedle");
+  await writer.applyBatch([upsert(original), upsert(doc("second.md", "oldneedle"))]);
+  const handle = await reader();
+  const oldStats = handle.stats().logical;
+  const page = handle.listInventory({ limit: 1 });
+  assert.equal(typeof page.nextCursor, "string");
+  const child = fork(new URL("./fixtures/persistent-reader-child.mjs", import.meta.url), [indexPath], { stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const response = () => Promise.race([
+    once(child, "message").then(([message]) => message),
+    once(child, "exit").then(([code]) => { throw new Error(`reader exited ${code}: ${stderr}`); }),
+  ]);
+  try {
+    const initial = await response();
+    assert.equal(initial.hits[0].documentId, "child");
+    const result = await writer.rebuild([doc("new.md", "newneedle")]);
+    assert.equal(result.retirementError, undefined);
+    assert.deepEqual(handle.stats().logical, oldStats);
+    assert.equal(handle.lookup("child").fingerprint, fingerprint(original));
+    assert.equal(handle.lookup("new"), null);
+    assert.equal(handle.search("independentneedle").length, 1);
+    assert.equal(handle.listInventory({ limit: 1, cursor: page.nextCursor }).entries.length, 1);
+    assert.deepEqual(await writer.reclaimRetired(), { removed: 0, retained: 1 });
+    await handle.refresh();
+    assert.equal(handle.lookup("child"), null);
+    assert.equal(handle.search("newneedle").length, 1);
+    assert.throws(() => handle.listInventory({ limit: 1, cursor: page.nextCursor }));
+    // Only the independent child's old lease remains now.
+    assert.deepEqual(await writer.reclaimRetired(), { removed: 0, retained: 1 });
+    const refreshed = response();
+    child.send("refresh");
+    assert.deepEqual(await refreshed, { total: 1, hits: [] });
+    assert.deepEqual(await writer.reclaimRetired(), { removed: 1, retained: 0 });
+    await writer.rebuild([]);
+    await handle.close();
+    assert.deepEqual(await writer.reclaimRetired(), { removed: 0, retained: 1 });
+    const exited = once(child, "exit");
+    child.send("close");
+    assert.equal((await exited)[0], 0, stderr);
+    assert.deepEqual(await writer.reclaimRetired(), { removed: 1, retained: 0 });
+    assert.deepEqual(await writer.reclaimRetired(), { removed: 0, retained: 0 });
+    const current = await reader();
+    assert.equal(current.stats().logical.documents.total, 0);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+  }
+});
+
+for (const damage of ["malformed CURRENT", "incompatible FORMAT", "corrupt meta.json"]) {
+  test(`${damage} requires explicit recovery from consumer sources`, async (t) => {
+    const { indexPath, writer, reader } = await fixture(t);
+    await writer.applyBatch([upsert(doc("old.md", "discarded"))]);
+    await writer.close();
+    const currentPath = join(indexPath, "CURRENT");
+    const oldCurrent = await readFile(currentPath, "utf8");
+    const target = join(indexPath, oldCurrent.trim());
+    if (damage === "malformed CURRENT") await writeFile(currentPath, "../invalid\n");
+    if (damage === "incompatible FORMAT") {
+      const formatPath = join(target, "FORMAT");
+      await writeFile(formatPath, (await readFile(formatPath, "utf8")).replace("schema=1", "schema=999"));
+    }
+    if (damage === "corrupt meta.json") await writeFile(join(target, "meta.json"), "not JSON");
+    const damagedCurrent = await readFile(currentPath, "utf8");
+    const files = (await readdir(indexPath)).sort();
+    for (const open of [api.openPersistentReader, api.openPersistentWriter]) {
+      await assert.rejects(open(indexPath), (error) => {
+        assert.equal(error.code, "ERR_OKF_REBUILD_REQUIRED");
+        assert.match(error.message, /rebuild|recover/i);
+        return true;
+      });
+      assert.equal(await readFile(currentPath, "utf8"), damagedCurrent);
+      assert.deepEqual((await readdir(indexPath)).sort(), files);
+    }
+    await assert.rejects(api.rebuildPersistentIndex(indexPath, [doc("invalid.md", "bad", "status: stable")]));
+    assert.equal(await readFile(currentPath, "utf8"), damagedCurrent);
+    const source = doc("recovered.md", "recoveredneedle");
+    const recovered = await api.rebuildPersistentIndex(indexPath, [source]);
+    try {
+      assert.notEqual(await readFile(currentPath, "utf8"), oldCurrent);
+      await assert.rejects(api.openPersistentWriter(indexPath), { code: "ERR_OKF_CACHE_BUSY" });
+      const handle = await reader();
+      assert.equal(handle.lookup("old"), null);
+      assert.equal(handle.lookup("recovered").fingerprint, fingerprint(source));
+      assert.equal(handle.search("recoveredneedle").length, 1);
+      await recovered.applyBatch([upsert(doc("later.md", "laterneedle"))]);
+      await handle.refresh();
+      assert.equal(handle.lookup("later").documentId, "later");
+    } finally {
+      await recovered.close();
+    }
+  });
+}
+
+test("recovery requires an existing CURRENT and respects the writer lock", async (t) => {
+  const { root, indexPath, writer } = await fixture(t);
+  await assert.rejects(api.rebuildPersistentIndex(indexPath, []), { code: "ERR_OKF_CACHE_BUSY" });
+  const missing = join(root, "missing");
+  await assert.rejects(api.openPersistentReader(missing), { code: "ERR_OKF_READ" });
+  assert.equal((await readdir(root)).includes("missing"), false);
+  await assert.rejects(api.rebuildPersistentIndex(missing, []), { code: "ERR_OKF_READ" });
+  await writer.close();
+  await rm(join(indexPath, "CURRENT"));
+  // Existing index directories do not authorize guessing a recovery target.
+  await assert.rejects(api.rebuildPersistentIndex(indexPath, []), { code: "ERR_OKF_READ" });
+  await assert.rejects(readFile(join(indexPath, "CURRENT")), { code: "ENOENT" });
 });

@@ -5,6 +5,7 @@ export {
   createPersistentIndex,
   openPersistentReader,
   openPersistentWriter,
+  rebuildPersistentIndex,
   OkfPersistentError,
 } from "./persistent-api.js";
 export { validateOkfDocument } from "./validate-okf-document.js";
@@ -33,6 +34,8 @@ export type {
   OkfPersistentInventoryEntry,
   OkfPersistentInventoryPage,
   OkfPersistentReader,
+  OkfPersistentRebuild,
+  OkfPersistentReclaim,
   OkfPersistentStats,
   OkfPersistentWriter,
   OkfSearch,

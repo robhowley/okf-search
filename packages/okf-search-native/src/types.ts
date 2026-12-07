@@ -218,7 +218,8 @@ export interface OkfSearchHit {
 export type OkfPersistentErrorCode =
   | "ERR_OKF_COMMIT_UNCERTAIN"
   | "ERR_OKF_WRITER_UNUSABLE"
-  | "ERR_OKF_HANDLE_CLOSED";
+  | "ERR_OKF_HANDLE_CLOSED"
+  | "ERR_OKF_REBUILD_REQUIRED";
 
 export type OkfPersistentBatchOperation =
   | { readonly type: "upsert"; readonly input: OkfDocumentInput }
@@ -231,8 +232,25 @@ export interface OkfPersistentCommit {
   readonly refreshError?: string;
 }
 
+export interface OkfPersistentRebuild {
+  /** Decimal opstamp of the published replacement. */
+  readonly opstamp: string;
+  /** Publication succeeded; retry cleanup explicitly with reclaimRetired(). */
+  readonly retirementError?: string;
+}
+
+export interface OkfPersistentReclaim {
+  readonly removed: number;
+  /** Busy leases or platform errors prevented removal; retry explicitly. */
+  readonly retained: number;
+}
+
 export interface OkfPersistentWriter {
   applyBatch(ops: readonly OkfPersistentBatchOperation[]): Promise<OkfPersistentCommit>;
+  /** Replace all documents, preserving accepted submission order. */
+  rebuild(inputs: readonly OkfDocumentInput[]): Promise<OkfPersistentRebuild>;
+  /** Retry removal of non-current directories under the root writer lock. */
+  reclaimRetired(): Promise<OkfPersistentReclaim>;
   /** Fence new submissions and drain accepted work, without an implicit commit. */
   close(): Promise<void>;
 }
