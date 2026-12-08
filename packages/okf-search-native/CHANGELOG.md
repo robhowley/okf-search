@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.0](https://github.com/robhowley/okf-search/compare/okf-search-native-v0.8.0...okf-search-native-v0.9.0) (2026-12-08)
+
+
+### Features
+
+* **okf-search-native:** add live persistent index core ([#107](https://github.com/robhowley/okf-search/issues/107)) ([dd981a9](https://github.com/robhowley/okf-search/commit/dd981a9f83d713ca73b534ee9d5ea635cee41ec5))
+* **okf-search-native:** expose persistent Node readers and writers ([#108](https://github.com/robhowley/okf-search/issues/108)) ([7097c1c](https://github.com/robhowley/okf-search/commit/7097c1c0b580487ba96f5638a329200aa6698d09))
+* **okf-search-native:** rebuild persistent indexes online ([#109](https://github.com/robhowley/okf-search/issues/109)) ([336cee9](https://github.com/robhowley/okf-search/commit/336cee9aacc74924b842fa402d7901964ebf3345))
+
+
+### Bug Fixes
+
+* **okf-search-native:** make the README easier to scan ([#113](https://github.com/robhowley/okf-search/issues/113)) ([0564385](https://github.com/robhowley/okf-search/commit/05643852242c596389608853abd7eed29bdb1fb7))
+
 ## [0.8.0](https://github.com/robhowley/okf-search/compare/okf-search-native-v0.7.1...okf-search-native-v0.8.0) (2026-12-06)
 
 
