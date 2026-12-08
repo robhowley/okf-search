@@ -25,6 +25,19 @@ export declare class NativeOkfSearch {
   removePath(path: string): boolean
 }
 
+export declare class PersistentBridge {
+  static openPersistentWriterRaw(path: string, create: boolean): Promise<unknown>
+  static openPersistentReaderRaw(path: string): Promise<unknown>
+  static applyPersistentBatchRaw(handle: unknown, operations: Array<object>): Promise<unknown>
+  static closePersistentWriterRaw(handle: unknown): Promise<void>
+  static refreshPersistentReaderRaw(handle: unknown): Promise<void>
+  static closePersistentReaderRaw(handle: unknown): Promise<void>
+  static searchPersistentRaw(handle: unknown, text: string, options?: SearchOptions | undefined | null): Array<SearchHit>
+  static lookupPersistentRaw(handle: unknown, documentId: string): unknown
+  static inventoryPersistentRaw(handle: unknown, limit: number, cursor?: string | undefined | null): unknown
+  static statsPersistentRaw(handle: unknown): unknown
+}
+
 export interface DegradedDocument {
   documentId: string
   path: string

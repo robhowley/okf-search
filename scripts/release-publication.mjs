@@ -35,6 +35,8 @@ export const NATIVE_PACKAGE_FILES = Object.freeze([
   "native.d.cts",
   ...NATIVE_ARTIFACTS,
   "package.json",
+  "prepared.cjs",
+  "prepared.d.cts",
 ])
 
 const SHA = /^[0-9a-f]{40}$/
@@ -92,13 +94,13 @@ function assertNativeManifest(manifest) {
       default: "./dist/index.mjs",
     },
     "./prepared": {
-      types: "./native.d.cts",
-      import: "./native.cjs",
-      require: "./native.cjs",
-      default: "./native.cjs",
+      types: "./prepared.d.cts",
+      import: "./prepared.cjs",
+      require: "./prepared.cjs",
+      default: "./prepared.cjs",
     },
   })
-  assert.deepEqual(manifest.files, ["dist", "native.cjs", "native.d.cts", "okf-search-native.*.node"])
+  assert.deepEqual(manifest.files, ["dist", "native.cjs", "native.d.cts", "prepared.cjs", "prepared.d.cts", "okf-search-native.*.node"])
   assert.equal(manifest.engines?.node, ">=22.19.0")
   assert.deepEqual(manifest.repository, {
     type: "git",

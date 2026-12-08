@@ -214,7 +214,7 @@ export async function verifyNativeConsumer(dependency, { typescript = null, onCo
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as api from "okf-search-native";
-assert.deepEqual(Object.keys(api).sort(), ["OkfError", "createOkfSearch", "openOkf", "validateOkfDocument"]);
+assert.deepEqual(Object.keys(api).sort(), ["OkfError", "OkfPersistentError", "createOkfSearch", "createPersistentIndex", "openOkf", "openPersistentReader", "openPersistentWriter", "validateOkfDocument"]);
 await assert.rejects(import("okf-search-native/native.cjs"), (error) => error?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED");
 const raw = { path: "raw.md", markdown: "---\\ntype: note\\n---\\nrelease-raw-needle\\n" };
 assert.deepEqual(api.validateOkfDocument(raw), { isValid: true, isIndexable: true, errors: [] });
@@ -236,12 +236,15 @@ assert.equal(await readFile(source, "utf8"), before);
 `,
       "root.cjs": `const assert = require("node:assert/strict");
 const api = require("okf-search-native");
-assert.deepEqual(Object.keys(api).sort(), ["OkfError", "createOkfSearch", "openOkf", "validateOkfDocument"]);
+assert.deepEqual(Object.keys(api).sort(), ["OkfError", "OkfPersistentError", "createOkfSearch", "createPersistentIndex", "openOkf", "openPersistentReader", "openPersistentWriter", "validateOkfDocument"]);
 const index = api.createOkfSearch([{ path: "cjs.md", markdown: "---\\ntype: cjs\\n---\\nrelease-cjs-needle\\n" }]);
 assert.equal(index.search("release-cjs-needle").length, 1);
 `,
       "prepared.mjs": `import assert from "node:assert/strict";
-import { NativeOkfSearch } from "okf-search-native/prepared";
+import * as preparedApi from "okf-search-native/prepared";
+const { NativeOkfSearch } = preparedApi;
+assert.deepEqual(Object.keys(preparedApi).filter(key => !["default", "module.exports"].includes(key)), ["NativeOkfSearch"]);
+for (const method of ["openPersistentWriterRaw","openPersistentReaderRaw","applyPersistentBatchRaw","closePersistentWriterRaw","refreshPersistentReaderRaw","closePersistentReaderRaw","searchPersistentRaw","lookupPersistentRaw","inventoryPersistentRaw","statsPersistentRaw"]) assert.equal(method in NativeOkfSearch, false, method);
 const section = { sectionId: "prepared#root", headingPath: "Prepared", text: "release-prepared-needle", startLine: 1, endLine: 3 };
 const document = { documentId: "prepared", path: "prepared.md", type: "note", conformance: "strict", diagnostics: [], title: "Prepared", tags: ["release"], status: "stable", stalenessClassified: true, trustTier: "human-reviewed", resource: "prepared", description: "release fixture", sourceText: "", sections: [section] };
 const index = NativeOkfSearch.fromPrepared([document]);
@@ -254,7 +257,10 @@ assert.equal(index.removeDocument("prepared"), false);
 assert.equal(index.removeDocument("missing"), false);
 `,
       "prepared.cjs": `const assert = require("node:assert/strict");
-const { NativeOkfSearch } = require("okf-search-native/prepared");
+const preparedApi = require("okf-search-native/prepared");
+assert.deepEqual(Object.keys(preparedApi), ["NativeOkfSearch"]);
+const { NativeOkfSearch } = preparedApi;
+for (const method of ["openPersistentWriterRaw","openPersistentReaderRaw","applyPersistentBatchRaw","closePersistentWriterRaw","refreshPersistentReaderRaw","closePersistentReaderRaw","searchPersistentRaw","lookupPersistentRaw","inventoryPersistentRaw","statsPersistentRaw"]) assert.equal(method in NativeOkfSearch, false, method);
 assert.deepEqual(NativeOkfSearch.fromPrepared([]).search("empty"), []);
 `,
     }
@@ -268,8 +274,15 @@ assert.deepEqual(NativeOkfSearch.fromPrepared([]).search("empty"), []);
 import { NativeOkfSearch, type PreparedDocument } from "okf-search-native/prepared";
 const handle: OkfSearch = createOkfSearch([]);
 const opened: Promise<OkfSearch> = openOkf(".");
+// @ts-expect-error The unordered bridge is not exported.
+import type { PersistentBridge } from "okf-search-native/prepared";
+type Assert<T extends true> = T;
+type NoPersistentStatics = Assert<Extract<keyof typeof NativeOkfSearch, "openPersistentWriterRaw" | "openPersistentReaderRaw" | "applyPersistentBatchRaw" | "closePersistentWriterRaw" | "refreshPersistentReaderRaw" | "closePersistentReaderRaw" | "searchPersistentRaw" | "lookupPersistentRaw" | "inventoryPersistentRaw" | "statsPersistentRaw"> extends never ? true : false>;
 const prepared: PreparedDocument[] = [];
 const native = NativeOkfSearch.fromPrepared(prepared);
+const save: (path: string) => Promise<void> = native.save;
+const rawOpen: (root: string, cachePath?: string | null) => Promise<NativeOkfSearch> = NativeOkfSearch.openRaw;
+void [save, rawOpen];
 void [handle, opened, native];
 `
       await writeFile(join(root, "types.mts"), types)

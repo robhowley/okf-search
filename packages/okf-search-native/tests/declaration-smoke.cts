@@ -1,6 +1,18 @@
 import {
   OkfError,
   createOkfSearch,
+  createPersistentIndex,
+  openPersistentReader,
+  openPersistentWriter,
+  type OkfPersistentWriter,
+  type OkfPersistentReader,
+  type OkfPersistentCommit,
+  type OkfPersistentBatchOperation,
+  type OkfPersistentInventoryEntry,
+  type OkfPersistentInventoryPage,
+  type OkfPersistentStats,
+  type OkfPersistentErrorCode,
+  OkfPersistentError,
   openOkf,
   validateOkfDocument,
   type OkfIndexStats,
@@ -24,6 +36,41 @@ type Same<T, U> =
   (<V>() => V extends T ? 1 : 2) extends
   (<V>() => V extends U ? 1 : 2) ? true : false;
 type Assert<T extends true> = T;
+type PersistentErrors = Assert<Same<OkfPersistentErrorCode, "ERR_OKF_COMMIT_UNCERTAIN" | "ERR_OKF_WRITER_UNUSABLE" | "ERR_OKF_HANDLE_CLOSED">>;
+const closedPersistentError: OkfPersistentError = new OkfPersistentError("ERR_OKF_HANDLE_CLOSED", "Closed");
+void closedPersistentError;
+type PersistentCreate = Assert<Same<typeof createPersistentIndex, (indexPath: string) => Promise<OkfPersistentWriter>>>;
+type PersistentWriterOpen = Assert<Same<typeof openPersistentWriter, (indexPath: string) => Promise<OkfPersistentWriter>>>;
+type PersistentReaderOpen = Assert<Same<typeof openPersistentReader, (indexPath: string) => Promise<OkfPersistentReader>>>;
+type PersistentBatch = Assert<Same<OkfPersistentWriter["applyBatch"], (ops: readonly OkfPersistentBatchOperation[]) => Promise<OkfPersistentCommit>>>;
+type PersistentSearch = Assert<Same<OkfPersistentReader["search"], OkfSearch["search"]>>;
+type PersistentRefresh = Assert<Same<OkfPersistentReader["refresh"], () => Promise<void>>>;
+type PersistentClose = Assert<Same<OkfPersistentReader["close"], () => Promise<void>>>;
+type PersistentWriterClose = Assert<Same<OkfPersistentWriter["close"], () => Promise<void>>>;
+type PersistentLookup = Assert<Same<OkfPersistentReader["lookup"], (documentId: string) => OkfPersistentInventoryEntry | null>>;
+type PersistentStats = Assert<Same<OkfPersistentReader["stats"], () => OkfPersistentStats>>;
+const persistentOperations: readonly OkfPersistentBatchOperation[] = [
+  { type: "upsert", input: { path: "note.md", markdown: "---\\ntype: note\\n---\\nBody" } },
+  { type: "remove", documentId: "note" },
+];
+declare const persistentReader: OkfPersistentReader;
+const persistentPage: OkfPersistentInventoryPage = persistentReader.listInventory({ limit: 100, cursor: "opaque" });
+declare const persistentCommit: OkfPersistentCommit;
+const losslessOpstamp: string = persistentCommit.opstamp;
+const refreshWarning: string | undefined = persistentCommit.refreshError;
+// @ts-expect-error Commits never expose a lossy numeric opstamp.
+const numericOpstamp: number = persistentCommit.opstamp;
+// @ts-expect-error Removing requires a document ID, not a document path field.
+const invalidPersistentRemove: OkfPersistentBatchOperation = { type: "remove", path: "note.md" };
+void [persistentOperations, persistentPage, losslessOpstamp, refreshWarning, numericOpstamp, invalidPersistentRemove];
+
+// @ts-expect-error The unordered persistent bridge is private.
+import type { PersistentBridge } from "okf-search-native/prepared";
+type NoPreparedPersistentStatics = Assert<Same<
+  Extract<keyof typeof NativeOkfSearch, "openPersistentWriterRaw" | "openPersistentReaderRaw" | "applyPersistentBatchRaw" | "closePersistentWriterRaw" | "refreshPersistentReaderRaw" | "closePersistentReaderRaw" | "searchPersistentRaw" | "lookupPersistentRaw" | "inventoryPersistentRaw" | "statsPersistentRaw">,
+  never
+>>;
+
 type ExactPreparedRemove = Assert<Same<
   NativeOkfSearch["removeDocument"],
   (documentId: string) => boolean

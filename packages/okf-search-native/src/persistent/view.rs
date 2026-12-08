@@ -1,5 +1,12 @@
 use super::*;
+use sha2::{Digest, Sha256};
+use std::ops::ControlFlow;
+use tantivy::DocSet;
 use tantivy::collector::TopDocs;
+use tantivy::index::{SegmentComponent, SegmentId};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct InventoryEntry {
@@ -37,6 +44,8 @@ pub(crate) struct PersistentView {
     pub(super) index: Index,
     pub(super) fields: PersistentFields,
     pub(crate) directory: String,
+    target: PathBuf,
+    cursor_secret: String,
     // Must drop after the searcher, reader and index. Every Arc clone pins this.
     _lease: File,
 }
@@ -73,6 +82,8 @@ impl PersistentReader {
                 index,
                 fields,
                 directory: name,
+                target: path.to_owned(),
+                cursor_secret: SegmentId::generate_random().uuid_string(),
                 _lease: lease,
             }),
         })
@@ -128,6 +139,147 @@ impl PersistentView {
             .transpose()
     }
 
+    /// Pages exact live markers in pinned segment/document order, not identity order.
+    /// Limits are 1..=10_000. A cursor belongs only to this installed view (or its
+    /// Arc clones), never an independently opened or refreshed view. Old views
+    /// remain pageable across writer flushes, commits and merges.
+    pub(crate) fn inventory_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<InventoryEntry>, Option<String>)> {
+        if !(1..=10_000).contains(&limit) {
+            return Err(PersistentError::Invalid(
+                "inventory page limit must be in 1..=10000".into(),
+            ));
+        }
+        let start = cursor.map(|value| self.decode_cursor(value)).transpose()?;
+        let mut entries = Vec::new();
+        let mut next = None;
+        self.visit_live_markers(start, |address| {
+            if entries.len() == limit {
+                next = Some(self.encode_cursor(address));
+                return Ok(ControlFlow::Break(()));
+            }
+            entries.push(self.read_inventory(address)?);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok((entries, next))
+    }
+
+    fn visit_live_markers(
+        &self,
+        start: Option<DocAddress>,
+        mut visit: impl FnMut(DocAddress) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let term = Term::from_field_u64(self.fields.marker, 1);
+        for (ordinal, segment) in self.searcher.segment_readers().iter().enumerate() {
+            let ordinal = ordinal as u32;
+            if start.is_some_and(|address| ordinal < address.segment_ord) {
+                continue;
+            }
+            let inverted = segment.inverted_index(self.fields.marker)?;
+            let Some(mut postings) = inverted.read_postings(&term, IndexRecordOption::Basic)?
+            else {
+                continue;
+            };
+            let mut doc = match start {
+                Some(address) if address.segment_ord == ordinal => postings.seek(address.doc_id),
+                _ => postings.doc(),
+            };
+            while doc != tantivy::TERMINATED {
+                if !segment.is_deleted(doc) && visit(DocAddress::new(ordinal, doc))?.is_break() {
+                    return Ok(());
+                }
+                doc = postings.advance();
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_cursor(&self, address: DocAddress) -> String {
+        // The per-view random secret is never exposed. Fixed-width digest plus
+        // canonical numeric encoding rejects altered offsets as well as other views.
+        let position = format!("v1:{}:{}", address.segment_ord, address.doc_id);
+        let mut digest = Sha256::new();
+        digest.update(self.cursor_secret.as_bytes());
+        digest.update(position.as_bytes());
+        format!("{position}:{:x}", digest.finalize())
+    }
+
+    fn decode_cursor(&self, cursor: &str) -> Result<DocAddress> {
+        let invalid = || PersistentError::Invalid("invalid inventory cursor for this view".into());
+        if cursor.len() > 100 {
+            return Err(invalid());
+        }
+        let mut parts = cursor.split(':');
+        if parts.next() != Some("v1") {
+            return Err(invalid());
+        }
+        let segment_ord: u32 = parts
+            .next()
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        let doc_id: u32 = parts
+            .next()
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        let address = DocAddress::new(segment_ord, doc_id);
+        if self.encode_cursor(address) != cursor
+            || self
+                .searcher
+                .segment_readers()
+                .get(segment_ord as usize)
+                .is_none_or(|segment| doc_id >= segment.max_doc())
+        {
+            return Err(invalid());
+        }
+        Ok(address)
+    }
+
+    /// Logical lengths of still-linked committed segment files in this view's
+    /// leased target. Excludes control files, other views' segments and staged
+    /// files. Not allocated disk blocks, mapped bytes or reader memory.
+    ///
+    /// Independent directory instances may unlink old mapped files after merge;
+    /// missing paths count as zero, while old mappings remain usable. This
+    /// on-demand sum is not atomic against concurrent unlink. Other I/O errors
+    /// and overflow fail rather than reporting a partial sum.
+    pub(crate) fn storage_bytes(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for segment in self.searcher.segment_readers() {
+            let mut meta = self
+                .index
+                .new_segment_meta(segment.segment_id(), segment.max_doc());
+            if let Some(opstamp) = segment.delete_opstamp() {
+                meta = meta.with_delete_meta(segment.num_deleted_docs(), opstamp);
+            }
+            for component in SegmentComponent::iterator() {
+                if *component == SegmentComponent::Delete && segment.delete_opstamp().is_none() {
+                    continue;
+                }
+                let path = self.target.join(meta.relative_path(*component));
+                let metadata = match std::fs::metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if !metadata.is_file() {
+                    return Err(PersistentError::Invalid(format!(
+                        "segment component is not a regular file: {}",
+                        path.display()
+                    )));
+                }
+                total = total.checked_add(metadata.len()).ok_or_else(|| {
+                    PersistentError::Invalid("persistent storage byte count overflow".into())
+                })?;
+            }
+        }
+        Ok(total)
+    }
+
     pub(super) fn check_owner(&self, field: Field, value: &str, owner: &str) -> Result<()> {
         // Exact terms, including deleted-row filtering in the pinned Searcher.
         // Do not scan markers or build an in-memory corpus ownership table.
@@ -177,23 +329,10 @@ impl PersistentView {
         &self,
         mut visit: impl FnMut(InventoryEntry) -> Result<()>,
     ) -> Result<()> {
-        let term = Term::from_field_u64(self.fields.marker, 1);
-        for (ordinal, segment) in self.searcher.segment_readers().iter().enumerate() {
-            let inverted = segment.inverted_index(self.fields.marker)?;
-            let Some(mut postings) = inverted.read_postings(&term, IndexRecordOption::Basic)?
-            else {
-                continue;
-            };
-            let mut doc = postings.doc();
-            while doc != tantivy::TERMINATED {
-                let address = DocAddress::new(ordinal as u32, doc);
-                if !segment.is_deleted(doc) {
-                    visit(self.read_inventory(address)?)?;
-                }
-                doc = postings.advance();
-            }
-        }
-        Ok(())
+        self.visit_live_markers(None, |address| {
+            visit(self.read_inventory(address)?)?;
+            Ok(ControlFlow::Continue(()))
+        })
     }
 
     /// Live marker scan is on-demand, never part of open or refresh.

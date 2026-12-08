@@ -186,9 +186,150 @@ filesystem changes. A preparation failure in `ingest` leaves an existing
 document unchanged, so a corrected replacement can be retried on the same
 usable handle.
 
+## Shared persistent index
+
+Use a persistent index when one process maintains a corpus and other processes
+search it independently. This is opt-in and separate from `openOkf`, `cachePath`,
+and `save`. A persistent index is a directory, not a snapshot file. There is no
+persistent prepared-document adapter.
+
+```js
+import {
+  createPersistentIndex, openPersistentWriter, openPersistentReader,
+} from "okf-search-native";
+
+// First initialization only, creates an empty index and never replaces one.
+const writer = await createPersistentIndex("./.cache/live-index");
+// On later starts instead: await openPersistentWriter("./.cache/live-index");
+const readerA = await openPersistentReader("./.cache/live-index");
+const readerB = await openPersistentReader("./.cache/live-index");
+try {
+  const commit = await writer.applyBatch([{
+    type: "upsert",
+    input: { path: "notes/one.md", markdown: "---\ntype: note\n---\nMemory safety.\n" },
+  }]);
+  if (commit.refreshError) console.warn(commit.refreshError);
+  await readerA.refresh();
+  console.log(readerA.search("memory"));
+  // readerB still has its previous complete view until its own refresh.
+} finally {
+  await Promise.all([readerA.close(), readerB.close()]);
+  await writer.close();
+}
+```
+
+### Open and lifetime
+
+All three factories take `indexPath: string` and return a promise. It is a
+filesystem directory path, with no options object, source directory, hidden
+Markdown scan, or fallback rebuild. Relative paths resolve at open time; later
+working-directory changes do not redirect refresh. Document paths inside batches
+remain logical relative `.md` identities with the normalization rules above.
+
+`createPersistentIndex` explicitly creates an empty index. Both open functions
+require an existing compatible index; they never initialize a missing one.
+There is one writer across processes. A second writer rejects with
+`ERR_OKF_CACHE_BUSY`; readers need no live writer and do not take its exclusive
+lock. Each reader owns a pinned committed view and a shared filesystem lease.
+Search, lookup, inventory and logical stats all use that view. `refresh()`
+installs a complete newer view; a failed refresh preserves the old usable view.
+Search is synchronous and uses the same options, validation and hit shape as RAM
+and snapshot handles. Opening and refreshing do not materialize a corpus-sized
+JavaScript inventory or read Markdown files.
+
+Explicitly close both kinds of handle. Writer operations execute in invocation
+order. Inputs are copied when `applyBatch` is called and validated before
+staging; later caller mutation cannot change accepted work. `close(): Promise<void>` fences new work,
+drains earlier accepted operations even after rejection, releases ownership, and
+never implicitly commits. Repeated close is harmless. Operations after close
+report `ERR_OKF_HANDLE_CLOSED`. Reader close also drains earlier refreshes.
+Process exit releases OS-backed locks and leases; it is not a substitute for
+normal close when ordering or errors matter.
+
+### Batches and commit outcomes
+
+```ts
+writer.applyBatch(ops: readonly OkfPersistentBatchOperation[]): Promise<OkfPersistentCommit>
+// Operation: { type: "upsert", input: OkfDocumentInput }
+//         or { type: "remove", documentId: string }
+// Commit: { opstamp: string, refreshError?: string }
+```
+
+A batch replaces whole documents or removes IDs (without `.md`), and publishes
+once. Duplicate operations on an ID and conflicting ownership reject before
+staging; removing another document does not authorize identity transfer in the
+same batch. Raw validation uses the existing strict JavaScript string conversion,
+including rejection of unpaired surrogates rather than replacement characters.
+Degraded but indexable input is accepted, as in RAM mode.
+
+- **Rejected before publication:** no part of the batch is visible. Validation
+  rejection leaves the writer usable. A staging failure invalidates it and
+  reports `ERR_OKF_WRITER_UNUSABLE`; close and reopen rather than retrying it.
+- **Confirmed commit:** resolves with a lossless decimal-string `opstamp`.
+  Compare using `BigInt`, not `Number`. `refreshError` means publication succeeded
+  but the writer's own view refresh failed. It is a health warning, not a rejected
+  or unapplied batch. Close/reopen the writer; independent readers may refresh.
+- **Uncertain commit:** rejects with `ERR_OKF_COMMIT_UNCERTAIN`. Close/reopen and
+  reconcile touched IDs and fingerprints before retrying; do not assume rollback.
+
+`OkfPersistentError` and its separate `OkfPersistentErrorCode` expose
+`ERR_OKF_COMMIT_UNCERTAIN`, `ERR_OKF_WRITER_UNUSABLE` and
+`ERR_OKF_HANDLE_CLOSED`. Existing `OkfErrorCode`
+and snapshot storage unions are unchanged. Other persistent failures reuse
+`OkfError`: `ERR_OKF_READ` for missing/unreadable opens,
+`ERR_OKF_CACHE_INVALID` for invalid format, cursor or ownership,
+`ERR_OKF_CACHE_BUSY` for writer contention, `ERR_OKF_WRITE` for write I/O,
+and `ERR_OKF_FIELD` or `ERR_OKF_PARSE` for raw input. Unsupported format versions are rejected, never
+silently rebuilt. Invalid search options remain `TypeError`.
+
+### Inventory, fingerprints and statistics
+
+```ts
+reader.lookup(documentId: string): OkfPersistentInventoryEntry | null
+reader.listInventory(options: { limit: number; cursor?: string }): OkfPersistentInventoryPage
+reader.stats(): OkfPersistentStats
+reader.refresh(): Promise<void>
+// Entry: { documentId: string, path: string, fingerprint: string }
+// Page: { entries: readonly OkfPersistentInventoryEntry[], nextCursor?: string }
+// Stats: { logical: OkfLogicalIndexStats,
+//          storage: { kind: "persistent-index-files", sizeInBytes: number } }
+```
+
+Fingerprints are `sha256:<lowercase hex>`, SHA-256 of the exact accepted raw
+Markdown encoded as UTF-8 before preparation. Whitespace, line endings and
+Unicode normalization differences matter. The `sha256` prefix identifies the
+algorithm, not a hash of prepared sections. Inventory markers and search rows
+publish together, so lookup, paging and logical stats cannot observe a mixed
+commit. Missing IDs return `null`.
+
+`limit` must be an integer from 1 through 1000. Pass `nextCursor` unchanged to
+continue; absence means exhausted. Order is unspecified, not sorted by document
+ID. Cursors belong to one installed view, not a portable offset: independent
+opens, foreign indexes and any refresh (even unchanged) reject earlier cursors.
+Finish a traversal before refresh or restart it afterward. Pages retain bounded
+results rather than collecting the entire inventory in Node.
+
+Logical stats have the same document counts and metadata families as RAM stats
+and stay pinned until refresh. Persistent `sizeInBytes` samples logical file
+lengths of still-linked committed Tantivy segment components for that installed
+view, including its delete generation. It excludes staged segments, segments
+outside that view, retired/replaced directories, `meta.json`, managed-file metadata,
+locks, `FORMAT`, `LEASE`, `CURRENT` and other index-root control files. This is
+not allocated disk space, mapped bytes, or reader memory. The sample is installed
+at open/refresh; stats does not synchronously walk the filesystem. Concurrent
+unlink can make old mapped components absent from that sample even while the
+pinned reader remains searchable. Other I/O failures reject open/refresh rather
+than installing a partial view. This is best-effort file accounting, not an
+atomic measurement of disk usage.
+
+Use supported local filesystems. Process-crash recovery does not establish
+power-loss durability or network-filesystem safety. Do not edit index internals,
+copy a changing directory as a backup, or delete lock/lease files under live
+handles. Online replacement and reclamation are not part of this API.
+
 ## Persistence
 
-Persistence is opt-in. Use `cachePath` when opening a directory and
+The following snapshot persistence is opt-in. Use `cachePath` when opening a directory and
 `save(path)` when publishing a handle snapshot. These are filesystem paths;
 document `path` values remain logical identities.
 

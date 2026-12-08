@@ -1,0 +1,200 @@
+{
+  "version": 1,
+  "node": "v24.22.3",
+  "platform": "darwin",
+  "arch": "arm64",
+  "config": {
+    "documents": 5000,
+    "readers": 3,
+    "iterations": 100
+  },
+  "method": {
+    "fixture": "okf-persistent-v1, deterministic path and Markdown bytes; checksum in setup",
+    "watchdog": "Each child is killed after 10 minutes; macOS memory collection times out after 30 seconds.",
+    "cold": "First API open in a fresh child, after module load. Not OS-cache cold; setup has populated filesystem caches.",
+    "warm": "Same child releases first handle, forces GC, then reopens. No OS cache drop.",
+    "timing": "API timers exclude process startup/module imports/IPC; processWallToResponseMs includes them. 50 untimed queries per reader, fixed query rotation, then configured iterations.",
+    "memory": "After identical warm-up and timed queries plus forced JS GC. All configured readers remain alive concurrently. Parent, setup and update children excluded; no RSS sums. Samples taken sequentially while children idle.",
+    "updates": "First min(documents,100) documents replaced in separate child. Persistent single applyBatch versus snapshot ingest plus save; refresh versus snapshot release/GC/reopen."
+  },
+  "setup": {
+    "fixtureVersion": "okf-persistent-v1",
+    "fixtureSha256": "e2f3b20b2c29806e30eb50df37adc431a4d58230bfefe68ab7750c322481f984",
+    "ramBuildMs": 104.347708,
+    "snapshotSaveMs": 33.664874999999995,
+    "persistentBuildAndCloseMs": 459.533083,
+    "snapshotFileBytes": 1447692,
+    "persistentStorage": {
+      "kind": "persistent-index-files",
+      "sizeInBytes": 2045883
+    },
+    "processWallToResponseMs": 672.528625
+  },
+  "modes": {
+    "snapshot": {
+      "readers": [
+        {
+          "coldProcessOpenMs": 34.68575,
+          "releaseBeforeReopenMs": 1.6511660000000035,
+          "warmReopenMs": 32.028292,
+          "query": {
+            "samples": 100,
+            "medianMs": 2.391291000000024,
+            "p95Ms": 2.624458000000004,
+            "checksum": 1000
+          },
+          "processWallToReadyMs": 479.32462499999986
+        },
+        {
+          "coldProcessOpenMs": 33.880458000000004,
+          "releaseBeforeReopenMs": 1.7803749999999994,
+          "warmReopenMs": 32.822459,
+          "query": {
+            "samples": 100,
+            "medianMs": 2.4378340000000094,
+            "p95Ms": 2.6386249999999905,
+            "checksum": 1000
+          },
+          "processWallToReadyMs": 482.0325419999999
+        },
+        {
+          "coldProcessOpenMs": 34.718290999999994,
+          "releaseBeforeReopenMs": 1.5710420000000056,
+          "warmReopenMs": 33.129917,
+          "query": {
+            "samples": 100,
+            "medianMs": 2.4044999999999845,
+            "p95Ms": 2.648291999999998,
+            "checksum": 1000
+          },
+          "processWallToReadyMs": 479.536958
+        }
+      ],
+      "memorySamples": [
+        {
+          "pid": 55707,
+          "source": "macOS vmmap -summary: Physical footprint (not PSS or RSS)",
+          "physicalFootprintBytes": 71722598
+        },
+        {
+          "pid": 55708,
+          "source": "macOS vmmap -summary: Physical footprint (not PSS or RSS)",
+          "physicalFootprintBytes": 72037171
+        },
+        {
+          "pid": 55709,
+          "source": "macOS vmmap -summary: Physical footprint (not PSS or RSS)",
+          "physicalFootprintBytes": 72456602
+        }
+      ],
+      "concurrentReaderMemoryTotals": {
+        "physicalFootprintBytes": 216216371
+      },
+      "update": {
+        "writerOpenMs": 32.854291,
+        "updateAndPublishMs": 303.374959,
+        "writerCloseMs": 0.022542000000044027,
+        "documents": 100,
+        "processWallToResponseMs": 382.6285419999999
+      },
+      "refreshed": [
+        {
+          "refreshOrSnapshotReopenMs": 32.36483300000009,
+          "updatedHits": 10
+        },
+        {
+          "refreshOrSnapshotReopenMs": 33.19095799999968,
+          "updatedHits": 10
+        },
+        {
+          "refreshOrSnapshotReopenMs": 33.12079099999983,
+          "updatedHits": 10
+        }
+      ]
+    },
+    "persistent": {
+      "readers": [
+        {
+          "coldProcessOpenMs": 2.127875000000003,
+          "releaseBeforeReopenMs": 1.5245829999999998,
+          "warmReopenMs": 1.456667000000003,
+          "query": {
+            "samples": 100,
+            "medianMs": 3.0620830000000296,
+            "p95Ms": 3.523832999999996,
+            "checksum": 1000
+          },
+          "processWallToReadyMs": 522.0115419999997
+        },
+        {
+          "coldProcessOpenMs": 1.770500000000002,
+          "releaseBeforeReopenMs": 1.5585420000000028,
+          "warmReopenMs": 1.4707919999999994,
+          "query": {
+            "samples": 100,
+            "medianMs": 3.0478749999999764,
+            "p95Ms": 3.5591669999999738,
+            "checksum": 1000
+          },
+          "processWallToReadyMs": 522.1857920000002
+        },
+        {
+          "coldProcessOpenMs": 1.2539580000000008,
+          "releaseBeforeReopenMs": 1.860208,
+          "warmReopenMs": 1.168375000000001,
+          "query": {
+            "samples": 100,
+            "medianMs": 3.0489169999999604,
+            "p95Ms": 3.5360410000000115,
+            "checksum": 1000
+          },
+          "processWallToReadyMs": 518.547333
+        }
+      ],
+      "memorySamples": [
+        {
+          "pid": 55769,
+          "source": "macOS vmmap -summary: Physical footprint (not PSS or RSS)",
+          "physicalFootprintBytes": 37014733
+        },
+        {
+          "pid": 55770,
+          "source": "macOS vmmap -summary: Physical footprint (not PSS or RSS)",
+          "physicalFootprintBytes": 37224448
+        },
+        {
+          "pid": 55771,
+          "source": "macOS vmmap -summary: Physical footprint (not PSS or RSS)",
+          "physicalFootprintBytes": 37748736
+        }
+      ],
+      "concurrentReaderMemoryTotals": {
+        "physicalFootprintBytes": 111987917
+      },
+      "update": {
+        "writerOpenMs": 1.4847500000000018,
+        "updateAndPublishMs": 281.74687500000005,
+        "writerCloseMs": 105.158458,
+        "documents": 100,
+        "commit": {
+          "opstamp": "15310"
+        },
+        "processWallToResponseMs": 433.7502079999995
+      },
+      "refreshed": [
+        {
+          "refreshOrSnapshotReopenMs": 0.6098329999999805,
+          "updatedHits": 10
+        },
+        {
+          "refreshOrSnapshotReopenMs": 1.0029169999997976,
+          "updatedHits": 10
+        },
+        {
+          "refreshOrSnapshotReopenMs": 1.0861249999998108,
+          "updatedHits": 10
+        }
+      ]
+    }
+  }
+}

@@ -32,6 +32,17 @@ pub(super) fn preparation_error(env: &Env, error: PreparationError) -> Error {
             "ERR_OKF_CACHE_INVALID" => format!("Invalid OKF cache: {}", error.path),
             "ERR_OKF_CACHE_INCOMPATIBLE" => format!("Incompatible OKF cache: {}", error.path),
             "ERR_OKF_CACHE_BUSY" => format!("Another writer holds OKF cache: {}", error.path),
+            "ERR_OKF_COMMIT_UNCERTAIN" => format!(
+                "Commit outcome uncertain; reopen and reconcile touched documents: {}",
+                error.path
+            ),
+            "ERR_OKF_WRITER_UNUSABLE" => {
+                format!(
+                    "Persistent writer must be closed and reopened: {}",
+                    error.path
+                )
+            }
+            "ERR_OKF_HANDLE_CLOSED" => format!("Persistent handle is closed: {}", error.path),
             _ => error.to_string(),
         };
         let mut value = env.create_error(Error::new(

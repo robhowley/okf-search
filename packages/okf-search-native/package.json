@@ -25,16 +25,18 @@
       "default": "./dist/index.mjs"
     },
     "./prepared": {
-      "types": "./native.d.cts",
-      "import": "./native.cjs",
-      "require": "./native.cjs",
-      "default": "./native.cjs"
+      "types": "./prepared.d.cts",
+      "import": "./prepared.cjs",
+      "require": "./prepared.cjs",
+      "default": "./prepared.cjs"
     }
   },
   "files": [
     "dist",
     "native.cjs",
     "native.d.cts",
+    "prepared.cjs",
+    "prepared.d.cts",
     "okf-search-native.*.node"
   ],
   "scripts": {
@@ -43,7 +45,7 @@
     "build:facade": "node scripts/build-facade.mjs",
     "check:rust": "cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings",
     "test:types": "tsc -p tsconfig.smoke.json",
-    "test:package-api": "node --test tests/package-api.test.mjs",
+    "test:package-api": "node --test tests/package-api.test.mjs tests/persistent-api.test.mjs",
     "test:rust": "cargo test --locked",
     "test:prepare-bundle": "node ../../scripts/check-private-bundling.mjs native",
     "typecheck": "pnpm run test:types",

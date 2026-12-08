@@ -79,16 +79,18 @@ test("manifest exposes only the friendly root and prepared binding", async () =>
       default: "./dist/index.mjs",
     },
     "./prepared": {
-      types: "./native.d.cts",
-      import: "./native.cjs",
-      require: "./native.cjs",
-      default: "./native.cjs",
+      types: "./prepared.d.cts",
+      import: "./prepared.cjs",
+      require: "./prepared.cjs",
+      default: "./prepared.cjs",
     },
   });
   assert.deepEqual(manifest.files, [
     "dist",
     "native.cjs",
     "native.d.cts",
+    "prepared.cjs",
+    "prepared.d.cts",
     "okf-search-native.*.node",
   ]);
   assert.equal(manifest.dependencies, undefined);
@@ -119,8 +121,12 @@ test("ESM and CommonJS resolve the root and prepared subpath", async () => {
   for (const root of [esmRoot, cjsRoot]) {
     assert.deepEqual(Object.keys(root).sort(), [
       "OkfError",
+      "OkfPersistentError",
       "createOkfSearch",
+      "createPersistentIndex",
       "openOkf",
+      "openPersistentReader",
+      "openPersistentWriter",
       "validateOkfDocument",
     ]);
     assert.equal("default" in root, false);
@@ -145,9 +151,21 @@ test("ESM and CommonJS resolve the root and prepared subpath", async () => {
     }).isValid, true);
   }
 
+  assert.equal(esmPrepared.NativeOkfSearch, cjsPrepared.NativeOkfSearch);
+  assert.equal(cjsPrepared.NativeOkfSearch, require("../native.cjs").NativeOkfSearch);
+  assert.deepEqual(Object.keys(esmPrepared).filter((key) => !["default", "module.exports"].includes(key)), ["NativeOkfSearch"]);
   for (const prepared of [esmPrepared, cjsPrepared]) {
+    assert.equal("PersistentBridge" in prepared, false);
+    for (const method of ["openPersistentWriterRaw","openPersistentReaderRaw","applyPersistentBatchRaw","closePersistentWriterRaw","refreshPersistentReaderRaw","closePersistentReaderRaw","searchPersistentRaw","lookupPersistentRaw","inventoryPersistentRaw","statsPersistentRaw"]) {
+      assert.equal(method in prepared.NativeOkfSearch, false, method);
+    }
+    for (const method of ["fromPrepared", "fromRaw", "openRaw", "validateRaw"]) {
+      assert.equal(typeof prepared.NativeOkfSearch[method], "function", method);
+    }
     assert.equal(typeof prepared.NativeOkfSearch.fromPrepared, "function");
     const index = prepared.NativeOkfSearch.fromPrepared([]);
+    assert.equal(index instanceof prepared.NativeOkfSearch, true);
+    assert.equal(index.constructor, prepared.NativeOkfSearch);
     assert.deepEqual(index.listTypes(), []);
   }
   assert.deepEqual(Object.keys(cjsPrepared), ["NativeOkfSearch"]);

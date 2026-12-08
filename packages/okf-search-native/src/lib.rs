@@ -4,6 +4,7 @@ mod filesystem;
 mod forward_fields;
 mod persistence;
 mod persistent;
+mod persistent_api;
 mod persistent_root;
 mod preparation;
 mod query;
