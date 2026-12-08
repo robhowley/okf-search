@@ -5,6 +5,10 @@ Markdown collections at native speed from Node.js, powered by Rust and Tantivy.
 Get the best matching section from each document, with its source path, line
 numbers, and snippet.
 
+[First search](#search-a-collection) · [Shared index](#one-shared-index-many-readers) ·
+[Snapshots](#snapshots) · [Benchmarks](#benchmarks) ·
+[API reference](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md)
+
 ## Install
 
 ```sh
@@ -56,41 +60,8 @@ Use the path and line numbers to open the source, and the heading and snippet
 to display a preview. Results contain at most one hit per document, ordered by
 relevance. See the [complete result shape](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#results).
 
-## Open and reuse an index
-
-Without options, `openOkf` reads and indexes the collection in memory. The
-handle does not watch files or write source files. Without a cache, call
-`openOkf` again to pick up source filesystem changes.
-
-To reuse a native snapshot across processes, pass a filesystem `cachePath`:
-
-```js
-import { openOkf } from "okf-search-native";
-
-const cachePath = "./.cache/knowledge.okf";
-const index = await openOkf("./knowledge", { cachePath });
-
-index.ingest({
-  path: "runbooks/new.md",
-  markdown: "---\ntype: runbook\n---\nNew material.\n",
-});
-await index.save(cachePath);
-```
-
-- **First open:** a missing cache is built from `root`; parent directories are
-  created, and the complete cache is published before `openOkf` resolves.
-- **Later open:** an existing cache is loaded without reading or requiring
-  `root`; saved document paths stay unchanged.
-- **Failures:** an existing directory, dangling link, unreadable, corrupt, or
-  incompatible cache destination rejects instead of silently rebuilding from
-  `root`. Damaged contents report `ERR_OKF_CACHE_INVALID`; unsupported cache
-  metadata reports `ERR_OKF_CACHE_INCOMPATIBLE`.
-- **No cache:** without `cachePath`, the handle stays in memory and creates no
-  cache artifacts. `cachePath` is a cache-file path, not a Markdown identity.
-
-`openOkf` recursively reads lowercase `.md` files, excluding files named exactly
-`index.md` or `log.md`. See the [persistence contract](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#persistence)
-for writer exclusion, snapshot timing, and filesystem caveats.
+Running search in multiple processes? [Use one shared index](#one-shared-index-many-readers)
+instead of loading a snapshot in each process.
 
 ## Already have Markdown strings?
 
@@ -153,7 +124,106 @@ Use relative `.md` paths, such as `runbooks/restart.md`. If preparation of a
 replacement fails, the existing document remains searchable.
 See [update results and path rules](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#update-and-reuse-the-handle).
 
-## Save a snapshot
+## Reuse or share an index
+
+By default, `openOkf` builds an in-memory index. For on-disk persistence, use a
+[snapshot](#snapshots) or a [shared index](#one-shared-index-many-readers).
+
+### One shared index, many readers
+
+Agent tools and user-facing search can run in separate Node.js processes and
+query the same memory-mapped index on local disk while it receives updates.
+
+#### Updater: publish changes
+
+Only one writer can be open per index, even across processes. Use
+`createPersistentIndex` to start with an empty index, or `openPersistentWriter`
+on later runs. Pass Markdown for new or changed documents in the batch; the
+writer doesn't scan or watch files.
+
+```js
+import { createPersistentIndex } from "okf-search-native";
+
+const writer = await createPersistentIndex("./.cache/live-index");
+try {
+  const commit = await writer.applyBatch([{
+    type: "upsert",
+    input: {
+      path: "runbooks/deployment.md",
+      markdown: "---\ntype: runbook\n---\nTo roll back a deployment, restore the previous release.\n",
+    },
+  }]);
+  if (commit.refreshError) console.warn(commit.refreshError);
+} finally {
+  await writer.close();
+}
+```
+
+If a batch returns `refreshError`, it was already published. Close and reopen the
+writer rather than replaying the batch. See [commit outcomes and errors](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#batches-and-commit-outcomes)
+for what to do if a commit is uncertain.
+
+#### Search worker: read and refresh
+
+Point each worker at the same index directory, not a snapshot `cachePath`.
+Workers don't need a running writer, and `search()` works just like in the
+quickstart. Each reader keeps searching its current view until it calls
+`refresh()`. That picks up committed updates without reopening the index or
+rereading Markdown, and it doesn't change what other readers see.
+
+```js
+import { openPersistentReader } from "okf-search-native";
+
+const reader = await openPersistentReader("./.cache/live-index");
+try {
+  console.log(reader.search("rollback deployment"));
+
+  // Later, after the updater publishes another batch:
+  await reader.refresh();
+  console.log(reader.search("rollback deployment"));
+} finally {
+  await reader.close();
+}
+```
+
+- [Check which documents are indexed](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#inventory-fingerprints-and-statistics) with inventory and source fingerprints.
+- [Replace or recover the index](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#replace-recover-and-reclaim) from Markdown your app supplies.
+
+### Snapshots
+
+#### Open and reuse an index
+
+Pass a snapshot file path as `cachePath`:
+
+```js
+import { openOkf } from "okf-search-native";
+
+const cachePath = "./.cache/knowledge.okf";
+const index = await openOkf("./knowledge", { cachePath });
+
+index.ingest({
+  path: "runbooks/new.md",
+  markdown: "---\ntype: runbook\n---\nNew material.\n",
+});
+await index.save(cachePath);
+```
+
+- **First open:** a missing cache is built from `root`; parent directories are
+  created, and the complete cache is published before `openOkf` resolves.
+- **Later open:** an existing cache is loaded without reading or requiring
+  `root`; saved document paths stay unchanged.
+- **Failures:** an existing directory, dangling link, unreadable, corrupt, or
+  incompatible cache destination rejects instead of silently rebuilding from
+  `root`. Damaged contents report `ERR_OKF_CACHE_INVALID`; unsupported cache
+  metadata reports `ERR_OKF_CACHE_INCOMPATIBLE`.
+- **No cache:** call `openOkf` again to pick up source changes. The handle does
+  not watch or write source files.
+
+`openOkf` recursively reads lowercase `.md` files, excluding files named exactly
+`index.md` or `log.md`. See the [persistence contract](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#persistence)
+for writer exclusion, snapshot timing, and filesystem caveats.
+
+#### Save a snapshot
 
 `save(path)` explicitly writes the current handle state. It is available on
 handles from both `openOkf` and `createOkfSearch`:
@@ -175,104 +245,6 @@ save. Concurrent writers to one destination reject with
 not replace a previous complete cache or poison a healthy handle. See the
 [full persistence contract](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#persistence)
 for locking, reader visibility, and filesystem caveats.
-
-## One writer, independent readers
-
-For a live corpus shared across Node processes, use a persistent index directory
-instead of loading a snapshot into each process. Initialization is explicit and
-empty; opening never scans Markdown or silently rebuilds an index:
-
-```js
-import {
-  createPersistentIndex, openPersistentWriter, openPersistentReader,
-} from "okf-search-native";
-
-const indexPath = "./.cache/live-index";
-const writer = await createPersistentIndex(indexPath); // first initialization
-// On later starts: const writer = await openPersistentWriter(indexPath);
-const readerA = await openPersistentReader(indexPath);
-const readerB = await openPersistentReader(indexPath); // may be another process
-try {
-  const commit = await writer.applyBatch([{
-    type: "upsert",
-    input: { path: "notes/one.md", markdown: "---\ntype: note\n---\nMemory safety.\n" },
-  }]);
-  if (commit.refreshError) console.warn(commit.refreshError);
-  await readerA.refresh();
-  console.log(readerA.search("memory safety"));
-  // readerB remains on its old view until it refreshes independently.
-} finally {
-  await Promise.all([readerA.close(), readerB.close()]);
-  await writer.close();
-}
-```
-
-There is one writer per index across processes, but readers also work with no
-writer running. Search is synchronous and uses the same options as RAM mode.
-Readers pin one complete committed view across search, inventory and logical
-stats until explicit refresh. `lookup(id)` returns its path and exact-source
-`sha256` fingerprint; `listInventory({ limit: 100 })` pages through entries without
-building a corpus-sized JavaScript inventory. Cursors cannot cross refreshes.
-
-A resolved batch is committed, even when it includes `refreshError`; do not
-retry it as an unapplied write. `ERR_OKF_COMMIT_UNCERTAIN` requires reopening and
-reconciling touched documents first. Close drains earlier accepted operations,
-never implicitly commits, and rejects new work. Always close handles explicitly.
-`indexPath` is a filesystem directory, separate from snapshot `cachePath` and
-logical Markdown paths. Existing `openOkf`, `save` and `/prepared` behavior stays
-unchanged. See the [persistent API](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#shared-persistent-index)
-for commit states, lifetime, errors, byte accounting and local-filesystem limits.
-
-### Replace or recover the live corpus
-
-Supply the complete replacement from sources you own. The library does not
-watch files, scan a source directory or choose when to rebuild:
-
-```js
-const rebuilt = await writer.rebuild([
-  { path: "notes/one.md", markdown: "---\ntype: note\n---\nUpdated memory safety.\n" },
-]);
-if (rebuilt.retirementError) console.warn(rebuilt.retirementError);
-await readerA.refresh(); // other readers keep their old complete view
-const cleanup = await writer.reclaimRetired();
-// If cleanup.retained > 0, refresh/close old readers in every process,
-// fix any filesystem errors, then explicitly retry reclaimRetired().
-```
-
-Rebuild replaces, rather than merges, the corpus. Earlier queued writes complete
-first; later queued writes use the replacement. `close()` drains accepted work
-and rejects new work. Before publication, a known rebuild failure leaves the old
-target live. A resolved rebuild is published even with `retirementError`; do not
-retry it as unapplied. Reclamation never removes the current directory or one
-leased by an old reader. Retained directories are safe to leave and retry later.
-
-On restart after a local process interruption, reopen the writer and inspect
-inventory. For `ERR_OKF_COMMIT_UNCERTAIN`, stop using the writer, close/reopen and
-inspect `CURRENT` plus inventory IDs/fingerprints before explicitly retrying.
-Never assume rollback or silently replay. If an incompatible or corrupt published
-root reports `ERR_OKF_REBUILD_REQUIRED`, close the writer if present, then recover:
-
-```js
-import { rebuildPersistentIndex } from "okf-search-native";
-
-// sourceInputs is the complete raw Markdown corpus supplied by your application.
-const recovered = await rebuildPersistentIndex(indexPath, sourceInputs);
-try {
-  // recovered is an open writer; readers refresh independently.
-  console.log(await recovered.reclaimRetired());
-} finally {
-  await recovered.close();
-}
-```
-
-Recovery requires an existing `CURRENT` entry, even if malformed, and does not
-read the broken target's contents or search old indexes. If `CURRENT` is a
-directory, inspect it and move or remove that obstruction before opening or
-recovering. Failed unpublished builds report `ERR_OKF_WRITE`, not live-index
-corruption. A missing index uses
-`createPersistentIndex`. Reader open never mutates or repairs an index. These
-guarantees cover local process interruption, not power loss or network
-filesystems. RAM, `/prepared` and portable snapshot behavior stays unchanged.
 
 ## Check documents and handle failures
 
@@ -318,90 +290,16 @@ console.log(index.listDegradedDocuments());
 
 ## Benchmarks
 
-### Reproduce persistent versus snapshot measurements
-
-From a checkout, build the package and run the isolated multiprocess harness:
-
-```sh
-pnpm install --frozen-lockfile
-PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=1.88.0 pnpm --filter okf-search-native build
-cd packages/okf-search-native
-node scripts/persistent-benchmark.mjs --documents=5000 --readers=3 --iterations=100 > /tmp/okf-persistent-benchmark.json
-```
-
-The harness creates and removes its own temporary index and snapshot. Its fixed
-`okf-persistent-v1` fixture and exact corpus SHA-256 are recorded in JSON; options,
-Node version and platform are included. Use identical options and builds for
-comparisons. The parent never loads the corpus or native index. Setup, readers
-and incremental updates use separate processes; all reader children remain live
-together for each mode's memory sample. A 10-minute per-child watchdog and
-30-second macOS memory-collection timeout fail stalled runs rather than emit
-partial measurements.
-
-- **Open:** first open in a fresh process, then release/GC/reopen in that same
-  process. "Cold process" does not mean cold filesystem cache: setup populates
-  caches and the harness never drops OS caches. API timers exclude process
-  startup/imports/IPC; separate wall-to-response timers include them.
-- **Query:** 50 identical untimed warm-up queries per child, then a fixed query
-  rotation, with median and p95 latency plus a result-count checksum.
-- **Updates:** a separate child replaces the first 100 documents (or the whole
-  fixture if smaller). Persistent mode times one batch; snapshot mode times
-  ingest plus save. Reader refresh is compared with snapshot release/GC/reopen.
-  Writer open and close are separately labeled.
-- **Storage:** snapshot-file length versus committed persistent segment-file
-  bytes, with the different scopes labeled. Neither measures reader memory.
-- **Memory:** Linux `/proc/PID/smaps_rollup` PSS and private clean+dirty resident
-  bytes; macOS `vmmap -summary` **Physical footprint**, not PSS or RSS. Unsupported
-  collectors fail rather than substitute RSS. Samples follow warm-up and forced
-  JS GC, cover only simultaneous reader children, and exclude parent/setup/update
-  processes. Per-child values and separately labeled totals are reported; macOS
-  footprint totals are not a deduplicated physical-memory measurement.
-
-### Measured persistent versus snapshot baseline
-
-Persistent readers opened/refreshed faster and had lower measured footprint,
-but searched slower and used more storage in this fixture. These are workload
-trade-offs, not universal thresholds.
-
-Measured at integrated release-build head
-`e33ff6a6387e542c944256aa70773e07433f4bc9` on macOS 26.6.2 (Darwin 25.6.0),
-arm64, Node 24.22.3, pnpm 11.22.0 and Rust/Cargo 1.88.0. The command above used
-5,000 documents, three concurrent readers and 100 measured queries per reader
-(after 50 warm-up queries). Fixture SHA-256:
-`e2f3b20b2c29806e30eb50df37adc431a4d58230bfefe68ab7750c322481f984`.
-The [complete JSON report](benchmarks/persistent-e33ff6a.json) preserves per-reader
-samples, collector labels and timing metadata (SHA-256:
-`cdb5d30ba22b9f4fda2029053f5e05dd035bd2ac111aaf9dcbe19f2edbe329ae`).
-To reproduce this baseline, check out that exact head before building and running.
-
-| Metric | Persistent | Snapshot |
-| :--- | ---: | ---: |
-| First API open, ms | 1.254–2.128 | 33.880–34.718 |
-| Warm reopen, ms | 1.168–1.471 | 32.028–33.130 |
-| Search median, ms | 3.048–3.062 | 2.391–2.438 |
-| Search p95, ms | 3.524–3.559 | 2.624–2.648 |
-| Refresh vs release/GC/reopen, ms | 0.610–1.086 | 32.365–33.191 |
-| Publish 100 replacements, ms | 281.747 | 303.375 |
-| Writer open / close, ms | 1.485 / 105.158 | 32.854 / 0.023 |
-| Storage, bytes | 2,045,883 | 1,447,692 |
-| Per-reader physical footprint, decimal MB | 37.01–37.75 | 71.72–72.46 |
-
-Ranges are per-reader values, not confidence intervals. Publish timings exclude
-writer open/close. First API open was not filesystem-cache cold. Storage compares
-committed segment files with a snapshot file, not equal accounting scopes or
-reader memory. Footprint came from macOS `vmmap -summary` after queries and forced
-JS GC, sampled sequentially while all three readers remained live. It is not
-PSS, private memory, RSS or a deduplicated system total. Linux PSS/private memory
-was not measured in this run. The older search-quality numbers below use a
-different workload and include single-process RSS, not these reader metrics.
-
-### Native versus MiniSearch
+### Search quality and performance: Native vs. MiniSearch
 
 Compared with `okf-minisearch`, `okf-search-native` had higher Recall@10 and
 lower median latency on both BEIR datasets. On the 100,000-document Natural
-Questions subset, median latency was 92% lower and Recall@10 was 10% higher.
+Questions subset, *median latency was 92% lower and Recall@10 was 10% higher*.
 
-### Datasets
+`okf-minisearch` uses [MiniSearch](https://github.com/lucaong/minisearch) as its
+search engine.
+
+#### Datasets
 
 [Natural Questions (NQ)][beir-nq] uses a 100,000-document Wikipedia subset, not
 the full BEIR corpus. [SciFact][beir-scifact] indexes 5,183 scientific abstracts.
@@ -418,7 +316,7 @@ Changes are relative to MiniSearch and calculated before rounding. Bold marks
 an improvement: higher search quality or lower time, index size, or memory.
 Timings are specific to these workloads.
 
-### Quality
+#### Quality
 
 | Metric | NQ MiniSearch | NQ Native | NQ change | SciFact MiniSearch | SciFact Native | SciFact change |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -432,7 +330,7 @@ Timings are specific to these workloads.
 Hit@10 is the percentage of queries with at least one relevant result in the
 first ten hits.
 
-### Latency
+#### Latency
 
 | Metric | NQ MiniSearch | NQ Native | NQ change | SciFact MiniSearch | SciFact Native | SciFact change |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -441,7 +339,7 @@ first ten hits.
 | p95 latency | 874.4 ms | 64.2 ms | **−93%** | 53.4 ms | 31.9 ms | **−40%** |
 | p99 latency | 1,223.4 ms | 82.1 ms | **−93%** | 74.5 ms | 42.5 ms | **−43%** |
 
-### Index stats
+#### Index stats
 
 | Metric | NQ MiniSearch | NQ Native | NQ change | SciFact MiniSearch | SciFact Native | SciFact change |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -451,6 +349,44 @@ first ten hits.
 
 [beir-nq]: https://github.com/beir-cellar/beir/blob/ef83d29307061c65d04b035b4f4e7c18bd8374af/README.md?plain=1#L344
 [beir-scifact]: https://github.com/beir-cellar/beir/blob/ef83d29307061c65d04b035b4f4e7c18bd8374af/README.md?plain=1#L358
+
+### Shared index vs. snapshots
+
+In a test with 5,000 documents and three concurrent readers, picking up changes
+with a shared index took 1.0 ms, versus 33.1 ms to reload a snapshot. The shared
+index also opened faster and had a smaller measured memory footprint per reader,
+but queries were slower and the measured disk footprint was larger.
+
+| Metric | Shared index | Snapshot |
+| :--- | ---: | ---: |
+| First open, ms | 1.8 | 34.7 |
+| Reopen in the same process, ms | 1.5 | 32.8 |
+| Search latency (median), ms | 3.0 | 2.4 |
+| Search latency (p95), ms | 3.5 | 2.6 |
+| Pick up changes, ms | 1.0 | 33.1 |
+| Publish 100 replacements, ms | 281.7 | 303.4 |
+| Writer open / close, ms | 1.5 / 105.2 | 32.9 / 0.0 |
+| Measured storage, bytes | 2,045,883 | 1,447,692 |
+| Per-reader macOS physical footprint, decimal MB | 37.2 | 72.0 |
+
+<details>
+<summary>Run the benchmark</summary>
+
+From the repository root on macOS or Linux, build and run the same comparison
+on your checkout: 5,000 generated documents, three reader processes per mode,
+and 100 timed queries per reader.
+
+```sh
+pnpm install --frozen-lockfile
+PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=1.88.0 pnpm --filter okf-search-native build
+cd packages/okf-search-native
+node scripts/persistent-benchmark.mjs --documents=5000 --readers=3 --iterations=100 > /tmp/okf-persistent-benchmark.json
+```
+
+The script creates and cleans up its own temporary index and snapshot. Read
+timings, memory samples and the corpus checksum in `/tmp/okf-persistent-benchmark.json`.
+
+</details>
 
 ## Reference
 
