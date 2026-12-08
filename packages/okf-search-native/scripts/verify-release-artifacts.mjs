@@ -10,7 +10,6 @@ const GLIBC_VERSION = /GLIBC_[0-9]+(?:\.[0-9]+)*/g;
 const targetToArtifact = {
   "x86_64-apple-darwin": "okf-search-native.darwin-x64.node",
   "aarch64-apple-darwin": "okf-search-native.darwin-arm64.node",
-  "x86_64-pc-windows-msvc": "okf-search-native.win32-x64-msvc.node",
   "x86_64-unknown-linux-gnu": "okf-search-native.linux-x64-gnu.node",
 };
 

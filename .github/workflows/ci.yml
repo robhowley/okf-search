@@ -67,12 +67,6 @@ jobs:
             artifact: okf-search-native.darwin-arm64.node
             napi-cross: false
             macos-deployment-target: '10.13'
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            node-arch: x64
-            artifact: okf-search-native.win32-x64-msvc.node
-            napi-cross: false
-            macos-deployment-target: ''
     steps:
       - name: Checkout
         uses: actions/checkout@v4

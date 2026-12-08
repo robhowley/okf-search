@@ -49,14 +49,6 @@ const expectedRows = [
     "napi-cross": false,
     "macos-deployment-target": "10.13",
   },
-  {
-    runner: "windows-latest",
-    target: "x86_64-pc-windows-msvc",
-    "node-arch": "x64",
-    artifact: "okf-search-native.win32-x64-msvc.node",
-    "napi-cross": false,
-    "macos-deployment-target": "",
-  },
 ];
 
 async function parseWorkflow(path) {
@@ -66,7 +58,7 @@ async function parseWorkflow(path) {
 }
 
 for (const [label, spec] of Object.entries(workflows)) {
-  test(`${label} native matrix binds Node and dependency installation to all four target CPUs`, async () => {
+  test(`${label} native matrix binds Node and dependency installation to all three target CPUs`, async () => {
     const workflow = await parseWorkflow(spec.path);
     const job = workflow.jobs[spec.job];
     assert.deepEqual(job.strategy.matrix.include, expectedRows);
@@ -136,8 +128,8 @@ test("the build owner applies common flags, target options, and facade sequencin
   assert.equal(events[0].options.stdio, "inherit");
   assert.equal(events[1], "facade");
   assert.deepEqual(
-    parseBuildArguments(["--target", "x86_64-pc-windows-msvc", "--use-napi-cross=false"]),
-    { release: false, target: "x86_64-pc-windows-msvc", useNapiCross: false },
+    parseBuildArguments(["--target", "x86_64-apple-darwin", "--use-napi-cross=false"]),
+    { release: false, target: "x86_64-apple-darwin", useNapiCross: false },
   );
 });
 

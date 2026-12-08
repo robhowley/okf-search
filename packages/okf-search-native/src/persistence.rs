@@ -40,13 +40,6 @@ pub(super) struct WriterGuard {
 fn reject_alias(path: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & 0x400 != 0 {
-                    return Err(std::io::Error::other("reparse destination is not writable"));
-                }
-            }
             if !meta.is_file() || meta.file_type().is_symlink() {
                 return Err(std::io::Error::other(
                     "destination must be a regular non-symlink file",
@@ -1654,39 +1647,5 @@ mod tests {
         } else {
             assert!(other.is_ok());
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn persistence_windows_delete_sharing_and_denied_replacement() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let path = destination(&temp);
-        let old = engine("old");
-        let new = engine("new");
-        save(&old, &path);
-        let mut cooperating = File::open(&path).unwrap();
-        save(&new, &path);
-        let mut old_bytes = Vec::new();
-        cooperating.read_to_end(&mut old_bytes).unwrap();
-        assert_eq!(
-            inventory(&decode_cache(&old_bytes, &path).unwrap()),
-            inventory(&old)
-        );
-        drop(cooperating);
-        let denied = OpenOptions::new()
-            .read(true)
-            .share_mode(1 | 2)
-            .open(&path)
-            .unwrap();
-        let guard = WriterGuard::acquire(&path).unwrap();
-        assert_eq!(
-            Snapshot::capture(&old).publish(&guard).unwrap_err().code,
-            "ERR_OKF_WRITE"
-        );
-        assert_eq!(inventory(&load(&path).unwrap().unwrap()), inventory(&new));
-        drop(denied);
-        drop(guard);
-        save(&old, &path);
     }
 }

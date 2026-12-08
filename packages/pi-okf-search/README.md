@@ -73,7 +73,7 @@ Changes to the `root` setting or its Markdown files do not appear in search resu
 
 ## Requirements
 
-Requires Node.js `>=22.19.0`. Prebuilt native addons support macOS x64/arm64 and Linux x64 with glibc `>=2.17`; Windows x64 is experimental. Other platforms are not currently supported.
+Requires Node.js `>=22.19.0`. Prebuilt native addons support macOS x64/arm64 and Linux x64 with glibc `>=2.17`. Other platforms are not currently supported.
 
 ## Development
 

@@ -111,11 +111,11 @@ Indexes remain in memory. Adding or removing a document changes the active index
 
 | Package | Runtime |
 | --- | --- |
-| `okf-search-native` | Node.js `>=22.19.0`; macOS x64/arm64 and Linux x64 with glibc `>=2.17`; Windows x64 is experimental |
+| `okf-search-native` | Node.js `>=22.19.0`; macOS x64/arm64 and Linux x64 with glibc `>=2.17` |
 | `pi-okf-search` | Node.js `>=22.19.0` and the same native platforms as `okf-search-native` |
 | `okf-minisearch` | Node.js `>=20` for directory loading, or a modern browser; ESM only |
 
-The native packages do not support browsers, Linux musl/Alpine, Linux arm64, or Windows arm64. Check the [native platform matrix](packages/okf-search-native/README.md#requirements-and-tested-platforms) before deploying.
+The native packages do not support browsers, Linux musl/Alpine, Linux arm64, or Windows. Check the [native platform matrix](packages/okf-search-native/README.md#requirements-and-tested-platforms) before deploying.
 
 ## Browser demo
 

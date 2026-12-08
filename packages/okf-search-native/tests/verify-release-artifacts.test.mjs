@@ -12,13 +12,11 @@ import {
 const targets = [
   "x86_64-apple-darwin",
   "aarch64-apple-darwin",
-  "x86_64-pc-windows-msvc",
   "x86_64-unknown-linux-gnu",
 ];
 const artifacts = [
   "okf-search-native.darwin-x64.node",
   "okf-search-native.darwin-arm64.node",
-  "okf-search-native.win32-x64-msvc.node",
   "okf-search-native.linux-x64-gnu.node",
 ];
 
@@ -38,7 +36,7 @@ async function withFixture(files, callback) {
   }
 }
 
-test("accepts the exact four nonempty native artifacts", async () => {
+test("accepts the exact three nonempty native artifacts", async () => {
   await withFixture(artifacts, async (root) => {
     assert.deepEqual(await verifyReleaseArtifacts(root), [...artifacts].sort());
   });
@@ -63,8 +61,8 @@ test("rejects an empty native artifact", async () => {
   });
 });
 
-test("rejects an extra native artifact", async () => {
-  await withFixture([...artifacts, "unexpected.node"], async (root) => {
+test("rejects a stale Windows native artifact", async () => {
+  await withFixture([...artifacts, "okf-search-native.win32-x64-msvc.node"], async (root) => {
     await assert.rejects(
       verifyReleaseArtifacts(root),
       /native release artifacts must be exactly/,
