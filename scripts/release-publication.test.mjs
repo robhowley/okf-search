@@ -172,7 +172,7 @@ function nativeManifest(overrides = {}) {
     engines: { node: ">=22.19.0" },
     license: "MIT",
     repository: { type: "git", url: "git+https://github.com/robhowley/okf-search.git", directory: "packages/okf-search-native" },
-    napi: { binaryName: "okf-search-native", targets: ["x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"] },
+    napi: { binaryName: "okf-search-native", targets: ["x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] },
     ...overrides,
   }
 }
@@ -1029,23 +1029,21 @@ test("release workflow keeps the transaction DAG, target CPU bindings, and candi
 
   const candidateJob = parsed.jobs.native_candidate_test
   assert.equal(candidateJob.strategy["fail-fast"], false)
-  assert.equal(candidateJob["continue-on-error"], "${{ matrix.allow-failure }}")
+  assert.equal(candidateJob["continue-on-error"], undefined)
   assert.deepEqual(
-    Object.fromEntries(candidateJob.strategy.matrix.include.map(({ target, "allow-failure": allowFailure }) => [target, allowFailure])),
-    {
-      "x86_64-unknown-linux-gnu": false,
-      "x86_64-apple-darwin": false,
-      "aarch64-apple-darwin": false,
-      "x86_64-pc-windows-msvc": true,
-    },
+    candidateJob.strategy.matrix.include.map(({ target }) => target),
+    ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"],
   )
+  for (const row of candidateJob.strategy.matrix.include) {
+    assert.equal(row["allow-failure"], undefined)
+  }
   assert.match(parsed.jobs.publication_transaction.if, /always\(\)/)
   assert.match(parsed.jobs.publication_transaction.if, /needs\.native_candidate_test\.result == 'success'/)
   assert.equal(parsed.jobs.publication_transaction.name, "Publish packages to npm")
   const releaseSteps = parsed.jobs.native_release_build.steps
   assert.equal(releaseSteps.find(({ name }) => name === "Install dependencies for target CPU").run, "pnpm install --frozen-lockfile --cpu=${{ matrix.node-arch }}")
-  assert.equal(parsed.jobs.native_release_build.strategy.matrix.include.length, 4)
-  assert.equal(parsed.jobs.native_candidate_test.strategy.matrix.include.length, 4)
+  assert.equal(parsed.jobs.native_release_build.strategy.matrix.include.length, 3)
+  assert.equal(parsed.jobs.native_candidate_test.strategy.matrix.include.length, 3)
   assert.equal(
     parsed.jobs.native_candidate_test.steps.find(({ name }) =>
       name === "Install proof dependencies without scripts for target CPU"

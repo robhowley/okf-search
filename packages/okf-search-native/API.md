@@ -637,16 +637,15 @@ candidates can differ from `okf-minisearch`. Browser use is not supported.
 
 ## Requirements and tested platforms
 
-Linux x64 and macOS x64/arm64 are fully supported. Windows x64 is experimental.
+Linux x64 and macOS x64/arm64 are fully supported.
 All targets require Node.js `>=22.19.0` and use Node-API 8.
 
 | Platform | Native artifact |
 | --- | --- |
 | macOS x64 | `okf-search-native.darwin-x64.node` |
 | macOS arm64 | `okf-search-native.darwin-arm64.node` |
-| Windows x64 (MSVC) | `okf-search-native.win32-x64-msvc.node` |
 | Linux x64 (glibc >= 2.17) | `okf-search-native.linux-x64-gnu.node` |
 
-Linux musl/Alpine, Linux arm64, Windows arm64, Bun, Deno, browsers, and other
+Linux musl/Alpine, Linux arm64, Windows, Bun, Deno, browsers, and other
 Node versions are not covered by this matrix.
 

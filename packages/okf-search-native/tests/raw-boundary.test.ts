@@ -267,7 +267,7 @@ describe("native raw preparation boundary", () => {
     expect(build.status, build.stderr).toBe(0);
     const temporary = mkdtempSync(join(tmpdir(), "okf-poison-fixture-"));
     try {
-      const library = process.platform === "darwin" ? "libokf_search_native.dylib" : process.platform === "win32" ? "okf_search_native.dll" : "libokf_search_native.so";
+      const library = process.platform === "darwin" ? "libokf_search_native.dylib" : "libokf_search_native.so";
       const addon = join(temporary, "fixture.node");
       const targetDirectory = process.env.CARGO_TARGET_DIR
         ? resolve(root, process.env.CARGO_TARGET_DIR)

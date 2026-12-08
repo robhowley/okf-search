@@ -461,8 +461,8 @@ first ten hits.
 ## Requirements
 
 Requires Node.js `>=22.19.0`. Includes TypeScript declarations and native
-binaries for macOS x64/arm64 and Linux x64 (glibc >= 2.17); Windows x64 is
-experimental. Browsers and Alpine/musl are not supported.
+binaries for macOS x64/arm64 and Linux x64 (glibc >= 2.17).
+Windows, browsers, and Alpine/musl are not supported.
 See the [full platform list](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/API.md#requirements-and-tested-platforms).
 
 ## License

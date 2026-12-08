@@ -103,12 +103,6 @@ jobs:
             artifact: okf-search-native.darwin-arm64.node
             napi-cross: false
             macos-deployment-target: '10.13'
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            node-arch: x64
-            artifact: okf-search-native.win32-x64-msvc.node
-            napi-cross: false
-            macos-deployment-target: ''
     steps:
       - name: Checkout immutable release commit
         uses: actions/checkout@v4
@@ -276,7 +270,6 @@ jobs:
     needs: [release_metadata, candidate_plan]
     if: needs.release_metadata.outputs.native_released == 'true' && needs.candidate_plan.result == 'success'
     runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.allow-failure }}
     permissions:
       actions: read
       contents: read
@@ -287,19 +280,12 @@ jobs:
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             node-arch: x64
-            allow-failure: false
           - runner: macos-latest
             target: x86_64-apple-darwin
             node-arch: x64
-            allow-failure: false
           - runner: macos-latest
             target: aarch64-apple-darwin
             node-arch: arm64
-            allow-failure: false
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            node-arch: x64
-            allow-failure: true
     steps:
       - name: Checkout immutable consumer proof
         uses: actions/checkout@v4

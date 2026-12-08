@@ -41,7 +41,6 @@ const packageNames = {
 const nativeArtifactSuffixes = {
   darwin: { x64: "darwin-x64", arm64: "darwin-arm64" },
   linux: { x64: "linux-x64-gnu" },
-  win32: { x64: "win32-x64-msvc" },
 };
 const nativeRootRuntimeExports = [
   "OkfError",
@@ -1661,7 +1660,6 @@ async function inspectNativeManifest(nativeTarball, extractionRoot) {
   assert.deepEqual(manifest.napi?.targets, [
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
-    "x86_64-pc-windows-msvc",
     "x86_64-unknown-linux-gnu",
   ]);
 

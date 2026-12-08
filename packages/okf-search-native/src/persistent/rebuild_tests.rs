@@ -446,14 +446,9 @@ fn reader_open_rechecks_current_if_retired_target_is_reclaimed_before_lease_lock
         wait_for(&temp.path().join("rebuild-ready"));
         writer.rebuild(vec![input("c", "replacement")]).unwrap();
         let reclaimed = writer.reclaim_retired().unwrap();
-        assert_eq!(reclaimed.removed + reclaimed.retained, 1);
-        #[cfg(unix)]
-        assert_eq!(reclaimed.removed, 1);
+        assert_eq!((reclaimed.removed, reclaimed.retained), (1, 0));
         signal(temp.path(), "rebuild-release");
         assert!(child.0.wait().unwrap().success(), "{point}");
-        if reclaimed.retained != 0 {
-            assert_eq!(writer.reclaim_retired().unwrap().removed, 1);
-        }
     }
 }
 

@@ -338,8 +338,8 @@ fn reclaim_one(root: &Path, name: &str, original: &str) -> Result<bool, Persiste
         #[cfg(test)]
         test_pause(root, "reclaim-partial");
     }
-    // All mapped files are gone and the name is quarantined. Closing the lease
-    // now also permits unlink on Windows, without ever replacing its inode.
+    // All mapped files are gone and the name is quarantined. Close the lease
+    // before unlinking it, without ever replacing its inode.
     drop(lease);
     fs::remove_file(retired.join(LEASE))?;
     #[cfg(test)]
