@@ -53,6 +53,79 @@ fn collect(view: &PersistentView, limit: usize) -> Vec<InventoryEntry> {
 }
 
 #[test]
+fn search_reports_stored_corruption_without_poisoning_or_relabeling_query_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut writer = PersistentWriter::create(temp.path(), vec![input("a", "healthy")]).unwrap();
+    let mut corrupt = TantivyDocument::default();
+    corrupt.add_text(writer.fields.search.body, "corruptneedle");
+    writer
+        .writer
+        .as_ref()
+        .unwrap()
+        .add_document(corrupt)
+        .unwrap();
+    writer.writer.as_mut().unwrap().commit().unwrap();
+    writer.reader.refresh().unwrap();
+    let view = writer.view();
+    let error = view.search("corruptneedle", None).unwrap_err();
+    assert!(
+        error.reason.starts_with("[ERR_OKF_REBUILD_REQUIRED]"),
+        "{error}"
+    );
+    assert!(error.reason.contains("source documents"));
+    assert_eq!(view.search("healthy", None).unwrap().len(), 1);
+    let options = SearchOptions {
+        limit: Some(-1.0),
+        snippet_length: None,
+        where_filter: None,
+        as_of: None,
+        match_mode: None,
+        fields: None,
+        boost: None,
+        fuzzy: None,
+    };
+    let error = view.search("healthy", Some(options)).unwrap_err();
+    assert!(
+        error.reason.starts_with("[ERR_OKF_INVALID_SEARCH_OPTIONS]"),
+        "{error}"
+    );
+    writer.apply_batch(vec![upsert("b", "accepted")]).unwrap();
+    writer.close().unwrap();
+}
+
+#[test]
+fn search_maps_only_known_typed_storage_corruption() {
+    let temp = tempfile::tempdir().unwrap();
+    let writer = PersistentWriter::create(temp.path(), vec![input("a", "healthy")]).unwrap();
+    let view = writer.view();
+    for error in [
+        tantivy::TantivyError::DataCorruption(tantivy::error::DataCorruption::comment_only(
+            "damaged postings",
+        )),
+        tantivy::TantivyError::InvalidArgument("invalid query".into()),
+        tantivy::TantivyError::SchemaError("query field mismatch".into()),
+    ] {
+        let corrupt = matches!(error, tantivy::TantivyError::DataCorruption(_));
+        let error = search_committed_impl(
+            &view.searcher,
+            &view.fields.search,
+            None,
+            "healthy",
+            None,
+            || Err(error),
+        )
+        .map_err(search_error)
+        .unwrap_err();
+        assert_eq!(
+            error.reason.starts_with("[ERR_OKF_REBUILD_REQUIRED]"),
+            corrupt,
+            "{error}"
+        );
+    }
+    writer.close().unwrap();
+}
+
+#[test]
 fn pages_exact_live_markers_across_segments_replacements_and_deletes() {
     let root = tempfile::tempdir().unwrap();
     let mut multi = input("multi", "first");
@@ -295,7 +368,7 @@ fn storage_reports_invalid_component_instead_of_a_partial_sum() {
     fs::create_dir(&path).unwrap();
     assert!(matches!(
         view.storage_bytes(),
-        Err(PersistentError::Invalid(_))
+        Err(PersistentError::RebuildRequired(_))
     ));
     fs::remove_dir(path).unwrap();
     writer.close().unwrap();

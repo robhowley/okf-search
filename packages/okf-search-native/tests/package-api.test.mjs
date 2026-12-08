@@ -127,6 +127,7 @@ test("ESM and CommonJS resolve the root and prepared subpath", async () => {
       "openOkf",
       "openPersistentReader",
       "openPersistentWriter",
+      "rebuildPersistentIndex",
       "validateOkfDocument",
     ]);
     assert.equal("default" in root, false);
@@ -156,7 +157,7 @@ test("ESM and CommonJS resolve the root and prepared subpath", async () => {
   assert.deepEqual(Object.keys(esmPrepared).filter((key) => !["default", "module.exports"].includes(key)), ["NativeOkfSearch"]);
   for (const prepared of [esmPrepared, cjsPrepared]) {
     assert.equal("PersistentBridge" in prepared, false);
-    for (const method of ["openPersistentWriterRaw","openPersistentReaderRaw","applyPersistentBatchRaw","closePersistentWriterRaw","refreshPersistentReaderRaw","closePersistentReaderRaw","searchPersistentRaw","lookupPersistentRaw","inventoryPersistentRaw","statsPersistentRaw"]) {
+    for (const method of ["openPersistentWriterRaw","openPersistentReaderRaw","applyPersistentBatchRaw","rebuildPersistentWriterRaw","recoverPersistentWriterRaw","reclaimPersistentRetiredRaw","closePersistentWriterRaw","refreshPersistentReaderRaw","closePersistentReaderRaw","searchPersistentRaw","lookupPersistentRaw","inventoryPersistentRaw","statsPersistentRaw"]) {
       assert.equal(method in prepared.NativeOkfSearch, false, method);
     }
     for (const method of ["fromPrepared", "fromRaw", "openRaw", "validateRaw"]) {

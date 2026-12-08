@@ -1,4 +1,4 @@
-//! Local-filesystem namespace for live indexes. No reclamation or power-loss guarantee.
+//! Local-filesystem namespace for live indexes. No power-loss guarantee.
 //! Writers retain the root lock before resolving CURRENT. Readers retain only a
 //! shared directory lease, until all mappings and in-flight uses have gone away.
 use super::persistent::PersistentError;
@@ -19,6 +19,11 @@ pub(super) struct WriterRelease {
 }
 
 impl WriterRelease {
+    pub(super) fn signal(&self) {
+        *self.released.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+
     pub(super) fn wait(&self) {
         let released = self.released.lock().unwrap();
         drop(
@@ -39,8 +44,7 @@ impl Drop for WriterGuard {
     fn drop(&mut self) {
         // Only the final Arc owner releases writer exclusivity.
         let _ = FileExt::unlock(&self.file);
-        *self.release.released.lock().unwrap() = true;
-        self.release.changed.notify_all();
+        self.release.signal();
     }
 }
 
@@ -76,19 +80,64 @@ fn validate_name(name: &str) -> Result<(), PersistentError> {
     Ok(())
 }
 
+// Persistent control files must not follow links or block on special files.
+pub(super) fn open_regular(path: &Path) -> std::io::Result<File> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn metadata_error(error: std::io::Error) -> PersistentError {
+    if error.kind() == ErrorKind::InvalidData {
+        PersistentError::RebuildRequired(error.to_string())
+    } else {
+        error.into()
+    }
+}
+
+pub(super) fn check_current_obstruction(root: &Path) -> Result<(), PersistentError> {
+    match fs::symlink_metadata(root.join("CURRENT")) {
+        Ok(metadata) if metadata.is_dir() => Err(PersistentError::Invalid(
+            "CURRENT is a directory; inspect it, then move or remove the obstructing directory before opening or recovering the index".into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn read_current(root: &Path) -> Result<Option<String>, PersistentError> {
-    let file = match super::persistence::open_regular(&root.join("CURRENT")) {
+    check_current_obstruction(root)?;
+    let file = match open_regular(&root.join("CURRENT")) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(metadata_error(error)),
     };
     let mut bytes = Vec::new();
     // Bound malformed metadata rather than reading arbitrary file sizes.
     file.take(130).read_to_end(&mut bytes)?;
     let value = std::str::from_utf8(&bytes)
-        .map_err(|_| PersistentError::Invalid("CURRENT is not UTF-8".into()))?;
+        .map_err(|_| PersistentError::RebuildRequired("CURRENT is not UTF-8".into()))?;
     let name = value.strip_suffix('\n').unwrap_or(value);
-    validate_name(name)?;
+    validate_name(name).map_err(|error| PersistentError::RebuildRequired(error.to_string()))?;
     Ok(Some(name.into()))
 }
 
@@ -101,6 +150,8 @@ pub(super) fn allocate_index(root: &Path) -> Result<String, PersistentError> {
         .tempdir_in(root)?
         .keep();
     let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+    #[cfg(test)]
+    test_pause(root, "allocated");
     let lease = File::create(path.join(LEASE))?;
     lease.sync_all()?;
     let mut format = File::create(path.join("FORMAT"))?;
@@ -114,17 +165,21 @@ pub(super) fn index_path(root: &Path, name: &str) -> PathBuf {
 }
 
 pub(super) fn check_format(path: &Path) -> Result<(), PersistentError> {
-    let file = match super::persistence::open_regular(&path.join("FORMAT")) {
+    let file = match open_regular(&path.join("FORMAT")) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(PersistentError::Invalid("missing index FORMAT".into()));
+            return Err(PersistentError::RebuildRequired(
+                "missing index FORMAT".into(),
+            ));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(metadata_error(error)),
     };
     let mut bytes = Vec::new();
     file.take(FORMAT.len() as u64 + 1).read_to_end(&mut bytes)?;
     if bytes != FORMAT.as_bytes() {
-        return Err(PersistentError::Invalid("incompatible index FORMAT".into()));
+        return Err(PersistentError::RebuildRequired(
+            "incompatible index FORMAT".into(),
+        ));
     }
     Ok(())
 }
@@ -135,13 +190,21 @@ pub(super) fn check_format(path: &Path) -> Result<(), PersistentError> {
 /// follows replacement, so an error never reports a known successful publication.
 pub(super) fn publish_current(root: &Path, name: &str) -> Result<(), PersistentError> {
     validate_name(name)?;
-    check_format(&index_path(root, name))?;
+    check_format(&index_path(root, name)).map_err(PersistentError::for_candidate)?;
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     writeln!(temporary, "{name}")?;
     temporary.as_file().sync_all()?;
+    #[cfg(test)]
+    test_pause(root, "switch-before");
+    // tempfile::persist uses rename on supported local filesystems. A returned
+    // rename error has not replaced CURRENT; a successful rename is publication.
+    // No fallible durability/cleanup step follows it. Network filesystems and
+    // power-loss durability are intentionally outside this contract.
     temporary
         .persist(root.join("CURRENT"))
         .map_err(|e| e.error)?;
+    #[cfg(test)]
+    test_pause(root, "switch-after");
     Ok(())
 }
 
@@ -149,26 +212,151 @@ pub(super) fn open_leased(root: &Path) -> Result<(String, PathBuf, File), Persis
     loop {
         let name = read_current(root)?.ok_or(PersistentError::NotInitialized)?;
         let path = index_path(root, &name);
+        #[cfg(test)]
+        test_pause(root, "reader-before-lease");
+        if let Err(error) = check_target_directory(&path) {
+            if read_current(root)?.as_deref() != Some(&name) {
+                continue;
+            }
+            return Err(error);
+        }
         // Open only an existing lease. Creating one could lock a different inode
         // from the directory's owner or a future reclaimer.
-        let lease = match super::persistence::open_regular(&path.join(LEASE)) {
+        let lease = match open_regular(&path.join(LEASE)) {
             Ok(lease) => lease,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if read_current(root)?.as_deref() != Some(&name) {
                     continue;
                 }
-                return Err(PersistentError::Invalid(
+                return Err(PersistentError::RebuildRequired(
                     "CURRENT target has no lease".into(),
                 ));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(metadata_error(error)),
         };
+        #[cfg(test)]
+        test_pause(root, "reader-after-lease-open");
         FileExt::lock_shared(&lease)?;
         if read_current(root)?.as_deref() != Some(&name) {
             continue;
         }
         check_format(&path)?;
         return Ok((name, path, lease));
+    }
+}
+
+fn check_target_directory(path: &Path) -> Result<(), PersistentError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(PersistentError::RebuildRequired(
+            "CURRENT target is not a directory".into(),
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(PersistentError::RebuildRequired(
+            "CURRENT target is missing".into(),
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// Only names made by our 32-character allocator are eligible. CURRENT accepts
+// older portable names too, but a name alone must never authorize broad deletion.
+fn owned_name(name: &str) -> bool {
+    name.strip_prefix("index-").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+pub(super) fn reclaim_retired(
+    root: &Path,
+    _lock: &WriterGuard,
+) -> Result<super::persistent::ReclaimOutcome, PersistentError> {
+    let mut outcome = super::persistent::ReclaimOutcome::default();
+    let current = read_current(root)?.ok_or(PersistentError::NotInitialized)?;
+    // Snapshot names before renaming entries, so a directory iterator cannot
+    // encounter the same generation again under its quarantine name.
+    let entries = fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
+    for entry in entries {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let original = name.strip_prefix("retired-").unwrap_or(&name);
+        if !owned_name(original) || original == current || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        // Busy, partial removal and platform failures are retryable counts, not
+        // a failed publication. Never recreate an absent lease inode.
+        match reclaim_one(root, &name, original) {
+            Ok(true) => outcome.removed += 1,
+            Ok(false) | Err(_) => outcome.retained += 1,
+        }
+    }
+    Ok(outcome)
+}
+
+fn reclaim_one(root: &Path, name: &str, original: &str) -> Result<bool, PersistentError> {
+    let path = root.join(name);
+    let lease = match open_regular(&path.join(LEASE)) {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // Allocation may die before LEASE exists, or quarantined deletion
+            // after unlinking LEASE. Only an empty directory is safe here.
+            return Ok(fs::remove_dir(&path).is_ok());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !FileExt::try_lock_exclusive(&lease)? {
+        return Ok(false);
+    }
+    if read_current(root)?.as_deref() == Some(original) {
+        return Ok(false);
+    }
+    // Keep the same lease inode until every mapped file is gone. Renaming under
+    // its exclusive lease means an interrupted deletion cannot leave a live-name
+    // directory whose lease would need replacing. Late readers recheck CURRENT
+    // after locking their original fd and never use the quarantined pathname.
+    let retired = root.join(format!("retired-{original}"));
+    if path != retired {
+        match fs::symlink_metadata(&retired) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::rename(&path, &retired)?;
+    }
+    #[cfg(test)]
+    test_pause(root, "reclaim-quarantined");
+    for entry in fs::read_dir(&retired)? {
+        let entry = entry?;
+        if entry.file_name() == LEASE {
+            continue;
+        }
+        // Index files are flat. Do not recurse into or follow unexpected entries.
+        if !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+        fs::remove_file(entry.path())?;
+        #[cfg(test)]
+        test_pause(root, "reclaim-partial");
+    }
+    // All mapped files are gone and the name is quarantined. Closing the lease
+    // now also permits unlink on Windows, without ever replacing its inode.
+    drop(lease);
+    fs::remove_file(retired.join(LEASE))?;
+    #[cfg(test)]
+    test_pause(root, "reclaim-unlinked-lease");
+    fs::remove_dir(&retired)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(super) fn test_pause(root: &Path, point: &str) {
+    if std::env::var("OKF_REBUILD_PAUSE").ok().as_deref() == Some(point) {
+        fs::write(root.join("rebuild-ready"), point).unwrap();
+        let started = std::time::Instant::now();
+        while !root.join("rebuild-release").exists() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 
@@ -193,7 +381,7 @@ mod tests {
         fs::remove_file(&lease).unwrap();
         assert!(matches!(
             open_leased(&root),
-            Err(PersistentError::Invalid(_))
+            Err(PersistentError::RebuildRequired(_))
         ));
         assert!(!lease.exists());
     }
@@ -385,7 +573,7 @@ mod tests {
             fs::write(temp.path().join("CURRENT"), name).unwrap();
             assert!(matches!(
                 read_current(temp.path()),
-                Err(PersistentError::Invalid(_))
+                Err(PersistentError::RebuildRequired(_))
             ));
         }
         let name = allocate_index(temp.path()).unwrap();
@@ -401,11 +589,11 @@ mod tests {
             fs::write(path.join("FORMAT"), FORMAT.replace(field, "unsupported")).unwrap();
             assert!(matches!(
                 check_format(&path),
-                Err(PersistentError::Invalid(_))
+                Err(PersistentError::RebuildRequired(_))
             ));
             assert!(matches!(
                 open_leased(temp.path()),
-                Err(PersistentError::Invalid(_))
+                Err(PersistentError::RebuildRequired(_))
             ));
         }
         assert!(publish_current(temp.path(), "../escape").is_err());

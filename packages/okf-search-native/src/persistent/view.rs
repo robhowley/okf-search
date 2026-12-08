@@ -101,6 +101,23 @@ impl PersistentReader {
     }
 }
 
+fn search_error(error: CommittedSearchError) -> Error {
+    let cause = match error {
+        CommittedSearchError::Index(EngineError::StoredInvariant(cause)) => cause,
+        CommittedSearchError::Index(EngineError::Tantivy(
+            error @ tantivy::TantivyError::DataCorruption(_),
+        )) => error.to_string(),
+        error => return error.into_napi(),
+    };
+    Error::new(
+        Status::GenericFailure,
+        format!(
+            "[ERR_OKF_REBUILD_REQUIRED] {}",
+            PersistentError::RebuildRequired(cause)
+        ),
+    )
+}
+
 impl PersistentView {
     pub(crate) fn search(
         &self,
@@ -108,6 +125,7 @@ impl PersistentView {
         options: Option<SearchOptions>,
     ) -> NapiResult<Vec<SearchHit>> {
         search_committed(&self.searcher, &self.fields.search, None, text, options)
+            .map_err(search_error)
     }
 
     pub(crate) fn section_count(&self) -> u64 {
@@ -129,7 +147,7 @@ impl PersistentView {
             .searcher
             .search(&query, &TopDocs::with_limit(2).order_by_score())?;
         if matches.len() > 1 {
-            return Err(PersistentError::Invalid(format!(
+            return Err(PersistentError::RebuildRequired(format!(
                 "duplicate inventory marker for `{document_id}`"
             )));
         }
@@ -267,7 +285,7 @@ impl PersistentView {
                     Err(error) => return Err(error.into()),
                 };
                 if !metadata.is_file() {
-                    return Err(PersistentError::Invalid(format!(
+                    return Err(PersistentError::RebuildRequired(format!(
                         "segment component is not a regular file: {}",
                         path.display()
                     )));
@@ -309,15 +327,19 @@ impl PersistentView {
 
     fn read_inventory(&self, address: DocAddress) -> Result<InventoryEntry> {
         let row: TantivyDocument = self.searcher.doc(address)?;
-        let json = required_text(&row, self.fields.inventory, "inventory")?;
+        let required = |field, name| {
+            required_text(&row, field, name)
+                .map_err(|error| PersistentError::RebuildRequired(error.to_string()))
+        };
+        let json = required(self.fields.inventory, "inventory")?;
         let entry: InventoryEntry = serde_json::from_str(&json).map_err(|error| {
-            PersistentError::Invalid(format!("invalid inventory marker: {error}"))
+            PersistentError::RebuildRequired(format!("invalid inventory marker: {error}"))
         })?;
-        if entry.document_id != required_text(&row, self.fields.search.document_id, "document_id")?
-            || entry.path != required_text(&row, self.fields.search.path, "path")?
+        if entry.document_id != required(self.fields.search.document_id, "document_id")?
+            || entry.path != required(self.fields.search.path, "path")?
             || entry.section_count == 0
         {
-            return Err(PersistentError::Invalid(
+            return Err(PersistentError::RebuildRequired(
                 "inventory marker disagrees with search row".into(),
             ));
         }

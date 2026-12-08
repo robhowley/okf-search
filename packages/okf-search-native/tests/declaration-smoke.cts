@@ -4,6 +4,9 @@ import {
   createPersistentIndex,
   openPersistentReader,
   openPersistentWriter,
+  rebuildPersistentIndex,
+  type OkfPersistentRebuild,
+  type OkfPersistentReclaim,
   type OkfPersistentWriter,
   type OkfPersistentReader,
   type OkfPersistentCommit,
@@ -15,6 +18,8 @@ import {
   OkfPersistentError,
   openOkf,
   validateOkfDocument,
+  type OkfDocumentInput,
+  type OkfErrorCode,
   type OkfIndexStats,
   type OkfIndexStorageStats,
   type OkfLogicalIndexStats,
@@ -36,13 +41,21 @@ type Same<T, U> =
   (<V>() => V extends T ? 1 : 2) extends
   (<V>() => V extends U ? 1 : 2) ? true : false;
 type Assert<T extends true> = T;
-type PersistentErrors = Assert<Same<OkfPersistentErrorCode, "ERR_OKF_COMMIT_UNCERTAIN" | "ERR_OKF_WRITER_UNUSABLE" | "ERR_OKF_HANDLE_CLOSED">>;
+type PersistentErrors = Assert<Same<OkfPersistentErrorCode, "ERR_OKF_COMMIT_UNCERTAIN" | "ERR_OKF_WRITER_UNUSABLE" | "ERR_OKF_HANDLE_CLOSED" | "ERR_OKF_REBUILD_REQUIRED">>;
 const closedPersistentError: OkfPersistentError = new OkfPersistentError("ERR_OKF_HANDLE_CLOSED", "Closed");
 void closedPersistentError;
 type PersistentCreate = Assert<Same<typeof createPersistentIndex, (indexPath: string) => Promise<OkfPersistentWriter>>>;
 type PersistentWriterOpen = Assert<Same<typeof openPersistentWriter, (indexPath: string) => Promise<OkfPersistentWriter>>>;
 type PersistentReaderOpen = Assert<Same<typeof openPersistentReader, (indexPath: string) => Promise<OkfPersistentReader>>>;
 type PersistentBatch = Assert<Same<OkfPersistentWriter["applyBatch"], (ops: readonly OkfPersistentBatchOperation[]) => Promise<OkfPersistentCommit>>>;
+type PersistentRebuild = Assert<Same<OkfPersistentWriter["rebuild"], (inputs: readonly OkfDocumentInput[]) => Promise<OkfPersistentRebuild>>>;
+type PersistentRecover = Assert<Same<typeof rebuildPersistentIndex, (indexPath: string, inputs: readonly OkfDocumentInput[]) => Promise<OkfPersistentWriter>>>;
+type PersistentReclaim = Assert<Same<OkfPersistentWriter["reclaimRetired"], () => Promise<OkfPersistentReclaim>>>;
+type RebuildResult = Assert<Same<OkfPersistentRebuild, { readonly opstamp: string; readonly retirementError?: string }>>;
+type ReclaimResult = Assert<Same<OkfPersistentReclaim, { readonly removed: number; readonly retained: number }>>;
+// @ts-expect-error Live recovery errors must not expand the RAM/snapshot error union.
+const rebuildRamError: OkfErrorCode = "ERR_OKF_REBUILD_REQUIRED";
+void rebuildRamError;
 type PersistentSearch = Assert<Same<OkfPersistentReader["search"], OkfSearch["search"]>>;
 type PersistentRefresh = Assert<Same<OkfPersistentReader["refresh"], () => Promise<void>>>;
 type PersistentClose = Assert<Same<OkfPersistentReader["close"], () => Promise<void>>>;
@@ -67,7 +80,7 @@ void [persistentOperations, persistentPage, losslessOpstamp, refreshWarning, num
 // @ts-expect-error The unordered persistent bridge is private.
 import type { PersistentBridge } from "okf-search-native/prepared";
 type NoPreparedPersistentStatics = Assert<Same<
-  Extract<keyof typeof NativeOkfSearch, "openPersistentWriterRaw" | "openPersistentReaderRaw" | "applyPersistentBatchRaw" | "closePersistentWriterRaw" | "refreshPersistentReaderRaw" | "closePersistentReaderRaw" | "searchPersistentRaw" | "lookupPersistentRaw" | "inventoryPersistentRaw" | "statsPersistentRaw">,
+  Extract<keyof typeof NativeOkfSearch, "openPersistentWriterRaw" | "openPersistentReaderRaw" | "applyPersistentBatchRaw" | "rebuildPersistentWriterRaw" | "recoverPersistentWriterRaw" | "reclaimPersistentRetiredRaw" | "closePersistentWriterRaw" | "refreshPersistentReaderRaw" | "closePersistentReaderRaw" | "searchPersistentRaw" | "lookupPersistentRaw" | "inventoryPersistentRaw" | "statsPersistentRaw">,
   never
 >>;
 

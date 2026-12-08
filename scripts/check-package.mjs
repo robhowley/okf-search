@@ -51,6 +51,7 @@ const nativeRootRuntimeExports = [
   "openOkf",
   "openPersistentReader",
   "openPersistentWriter",
+  "rebuildPersistentIndex",
   "validateOkfDocument",
 ];
 const nativeRootTypeExports = [
@@ -77,6 +78,8 @@ const nativeRootTypeExports = [
   "OkfPersistentInventoryEntry",
   "OkfPersistentInventoryPage",
   "OkfPersistentReader",
+  "OkfPersistentRebuild",
+  "OkfPersistentReclaim",
   "OkfPersistentStats",
   "OkfPersistentWriter",
   "OkfSearch",
@@ -999,6 +1002,7 @@ assert.deepEqual(Object.keys(api).sort(), [
   "openOkf",
   "openPersistentReader",
   "openPersistentWriter",
+  "rebuildPersistentIndex",
   "validateOkfDocument",
 ]);
 for (const forbidden of ["default", "NativeOkfSearch", "native", "loader"]) {
@@ -1095,6 +1099,7 @@ assert.deepEqual(Object.keys(api).sort(), [
   "openOkf",
   "openPersistentReader",
   "openPersistentWriter",
+  "rebuildPersistentIndex",
   "validateOkfDocument",
 ]);
 for (const forbidden of ["default", "NativeOkfSearch", "native", "loader"]) {

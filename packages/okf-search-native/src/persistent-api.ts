@@ -1,15 +1,20 @@
+// @ts-expect-error The facade typecheck intentionally excludes Node ambient types.
+import { resolve } from "node:path";
 import { PersistentBridge } from "../native.cjs";
 import type { LogicalIndexStats } from "../native.cjs";
 import { copyLogicalIndexStats, copySearchHit } from "./create-okf-search.js";
-import { nativeMessage, throwNativeError } from "./errors.js";
+import { OkfError, nativeMessage, throwNativeError } from "./errors.js";
 import { sanitizeSearchOptions } from "./search-options.js";
 import type {
+  OkfDocumentInput,
   OkfPersistentBatchOperation,
   OkfPersistentCommit,
   OkfPersistentErrorCode,
   OkfPersistentInventoryEntry,
   OkfPersistentInventoryPage,
   OkfPersistentReader,
+  OkfPersistentRebuild,
+  OkfPersistentReclaim,
   OkfPersistentStats,
   OkfPersistentWriter,
 } from "./types.js";
@@ -20,7 +25,9 @@ export class OkfPersistentError extends Error {
 
   constructor(code: OkfPersistentErrorCode, path: string, options?: ErrorOptions) {
     super(code === "ERR_OKF_COMMIT_UNCERTAIN"
-      ? `Commit outcome uncertain for ${path}; reopen and reconcile touched documents before retrying`
+      ? `Persistent outcome uncertain for ${path}; reopen and inspect inventory and CURRENT before explicitly retrying`
+      : code === "ERR_OKF_REBUILD_REQUIRED"
+      ? `Persistent index requires rebuild: ${path}; supply source documents to rebuildPersistentIndex (existing CURRENT required); use createPersistentIndex for a missing index`
       : code === "ERR_OKF_WRITER_UNUSABLE"
       ? `Persistent writer must be closed and reopened: ${path}`
       : `Persistent handle is closed: ${path}`, options);
@@ -32,7 +39,7 @@ export class OkfPersistentError extends Error {
 
 function translate(error: unknown, path: string): never {
   const message = nativeMessage(error);
-  for (const code of ["ERR_OKF_COMMIT_UNCERTAIN", "ERR_OKF_WRITER_UNUSABLE", "ERR_OKF_HANDLE_CLOSED"] as const) {
+  for (const code of ["ERR_OKF_COMMIT_UNCERTAIN", "ERR_OKF_WRITER_UNUSABLE", "ERR_OKF_HANDLE_CLOSED", "ERR_OKF_REBUILD_REQUIRED"] as const) {
     if (message.startsWith(`[${code}] `)) {
       throw new OkfPersistentError(code, path, { cause: error });
     }
@@ -106,6 +113,31 @@ function snapshotOperations(ops: readonly OkfPersistentBatchOperation[]): OkfPer
   });
 }
 
+function snapshotInputs(inputs: readonly OkfDocumentInput[]): OkfDocumentInput[] {
+  return [...inputs].map((input) => ({ path: input.path, markdown: input.markdown }));
+}
+
+/** Explicit recovery of an existing published root, never initialization. */
+export async function rebuildPersistentIndex(
+  indexPath: string,
+  inputs: readonly OkfDocumentInput[],
+): Promise<OkfPersistentWriter> {
+  // Capture cwd before array getters/iterators run. Leave invalid raw values for
+  // native validation, including empty strings and non-string JavaScript calls.
+  const root = typeof indexPath === "string" && indexPath.length > 0 && !/[\0\uD800-\uDFFF]/u.test(indexPath)
+    ? resolve(indexPath) : indexPath;
+  let handle: unknown;
+  try {
+    handle = await callAsync(indexPath, () => PersistentBridge.recoverPersistentWriterRaw(root, [...inputs]));
+  } catch (error) {
+    if (error instanceof OkfError && error.path === root) {
+      throw new OkfError(error.code, indexPath, { field: error.field, cause: error.cause });
+    }
+    throw error;
+  }
+  return writerFacade(indexPath, handle);
+}
+
 /** Explicitly initialize an empty index. Never open or replace an existing one. */
 export function createPersistentIndex(indexPath: string): Promise<OkfPersistentWriter> {
   return openWriter(indexPath, true);
@@ -117,11 +149,23 @@ export function openPersistentWriter(indexPath: string): Promise<OkfPersistentWr
 
 async function openWriter(indexPath: string, create: boolean): Promise<OkfPersistentWriter> {
   const handle = await callAsync(indexPath, () => PersistentBridge.openPersistentWriterRaw(indexPath, create));
+  return writerFacade(indexPath, handle);
+}
+
+function writerFacade(indexPath: string, handle: unknown): OkfPersistentWriter {
   const submissions = new Submissions(indexPath);
   return {
     applyBatch(ops) {
       return submissions.submit(() => snapshotOperations(ops), async (snapshot) =>
         await callAsync(indexPath, () => PersistentBridge.applyPersistentBatchRaw(handle, snapshot)) as OkfPersistentCommit);
+    },
+    rebuild(inputs) {
+      return submissions.submit(() => snapshotInputs(inputs), async (snapshot) =>
+        await callAsync(indexPath, () => PersistentBridge.rebuildPersistentWriterRaw(handle, snapshot)) as OkfPersistentRebuild);
+    },
+    reclaimRetired() {
+      return submissions.submit(() => undefined, async () =>
+        await callAsync(indexPath, () => PersistentBridge.reclaimPersistentRetiredRaw(handle)) as OkfPersistentReclaim);
     },
     close() {
       return submissions.close(() => callAsync(indexPath, () => PersistentBridge.closePersistentWriterRaw(handle)));
