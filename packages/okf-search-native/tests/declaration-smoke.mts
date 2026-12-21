@@ -174,7 +174,7 @@ type ExactSearchKeys = Assert<Same<
 >>;
 type ExactWhereKeys = Assert<Same<
   keyof NonNullable<OkfSearchOptions["where"]>,
-  "types" | "tagsAny" | "statuses" | "trustTiers" | "stale" | "conformance"
+  "types" | "tagsAny" | "bundlesAny" | "statuses" | "trustTiers" | "stale" | "conformance"
 >>;
 type ExactAutoSuggest = Assert<Same<
   OkfSearch["autoSuggest"],

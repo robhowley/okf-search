@@ -58,8 +58,8 @@ of `5`.
 
 ### Filters
 
-`where` supports `types`, `tagsAny`, `statuses`, `trustTiers`, `stale`, and
-`conformance`. `statuses` accepts `draft`, `stable`, or `deprecated`;
+`where` supports `types`, `tagsAny`, `bundlesAny`, `statuses`, `trustTiers`,
+`stale`, and `conformance`. `statuses` accepts `draft`, `stable`, or `deprecated`;
 `trustTiers` accepts `unverified`, `machine-confirmed`, or `human-reviewed`; and
 `conformance` accepts `strict` or `degraded`.
 
@@ -82,8 +82,23 @@ console.log(filteredHits.map(({ path, snippet }) => ({ path, snippet })));
 
 Type, tag, status, trust-tier, and conformance values are exact and
 case-sensitive. Values within one filter array are alternatives (OR); filter
-properties are combined with AND. Empty filter arrays impose no restriction.
-Filters restrict which results are returned without changing their scores.
+properties are combined with AND. Empty filter arrays impose no restriction,
+except `bundlesAny`. Filters restrict results without changing their scores.
+
+#### Bundle filter details
+
+`where: { bundlesAny: ["runbooks", "decisions"] }` matches documents whose ID
+begins with `runbooks/` or `decisions/`. For raw Markdown, the ID comes from the
+normalized path without `.md`: `runbooks/deploy/rollback.md` belongs to
+`runbooks`. An ID without a slash has no bundle. The prepared API uses the
+supplied `documentId`, not `path` or any Markdown metadata.
+
+Each selector is one nonempty Unicode string without `/` or NUL. Matching is
+case-sensitive and literal. Unknown selectors contribute no matches, and
+`bundlesAny: []` returns no hits. Omit the option for unscoped search.
+The filter runs before result ranking and limits. Scores use the whole index,
+not just selected bundles. Existing persistent indexes and snapshots support
+this filter without a format change or rebuild.
 
 #### Staleness filter details
 

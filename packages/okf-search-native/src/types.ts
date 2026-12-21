@@ -188,6 +188,8 @@ export interface OkfSearchOptions {
   where?: {
     types?: readonly string[];
     tagsAny?: readonly string[];
+    /** Exact first components of slash-delimited document IDs. Empty matches nothing. */
+    bundlesAny?: readonly string[];
     statuses?: readonly OkfStatus[];
     trustTiers?: readonly OkfTrustTier[];
     stale?: boolean;

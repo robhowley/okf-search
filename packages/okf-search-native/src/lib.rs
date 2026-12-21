@@ -34,8 +34,8 @@ use tantivy::collector::TopDocs;
 use tantivy::collector::{Collector, Count, SegmentCollector};
 use tantivy::directory::RamDirectory;
 use tantivy::query::{
-    BooleanQuery, BoostQuery, DisjunctionMaxQuery, FastFieldRangeQuery, FuzzyTermQuery, Occur,
-    Query, TermQuery, TermSetQuery,
+    BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FastFieldRangeQuery, FuzzyTermQuery,
+    InvertedIndexRangeQuery, Occur, Query, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TantivyDocument,
@@ -115,12 +115,40 @@ pub struct PreparedDocument {
     pub sections: Vec<PreparedSection>,
 }
 
-#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct BundleIds(BTreeSet<String>);
+
+impl FromNapiValue for BundleIds {
+    unsafe fn from_napi_value(
+        env: napi::sys::napi_env,
+        value: napi::sys::napi_value,
+    ) -> NapiResult<Self> {
+        let values = unsafe { Vec::<Utf16String>::from_napi_value(env, value) }?;
+        let mut ids = BTreeSet::new();
+        for value in values {
+            // Reject malformed UTF-16 rather than let it match a real U+FFFD bundle.
+            let id = String::from_utf16(&value)
+                .ok()
+                .filter(|id| !id.is_empty() && !id.contains(['/', '\0']))
+                .ok_or_else(|| {
+                    invalid_options(
+                        "where.bundlesAny must contain nonempty Unicode strings without '/' or NUL",
+                    )
+                })?;
+            ids.insert(id);
+        }
+        Ok(Self(ids))
+    }
+}
+
+#[napi(object, object_to_js = false)]
 #[derive(Clone, Debug)]
 pub struct SearchWhere {
     pub types: Option<Vec<String>>,
     #[napi(js_name = "tagsAny")]
     pub tags_any: Option<Vec<String>>,
+    #[napi(js_name = "bundlesAny", ts_type = "Array<string>")]
+    pub bundles_any: Option<BundleIds>,
     #[napi(ts_type = "Array<\"draft\" | \"stable\" | \"deprecated\">")]
     pub statuses: Option<Vec<String>>,
     #[napi(
@@ -147,7 +175,7 @@ pub struct SearchBoost {
     pub body: Option<f64>,
 }
 
-#[napi(object)]
+#[napi(object, object_to_js = false)]
 #[derive(Clone, Debug)]
 pub struct SearchOptions {
     pub limit: Option<f64>,
@@ -454,6 +482,7 @@ struct ResolvedWhere {
     // query explanations. Filter semantics remain exact and case-sensitive.
     types: Option<BTreeSet<String>>,
     tags_any: Option<BTreeSet<String>>,
+    bundles_any: Option<BundleIds>,
     statuses: Option<BTreeSet<String>>,
     trust_tiers: Option<BTreeSet<String>>,
     stale: Option<bool>,
@@ -511,6 +540,7 @@ fn resolve_where(value: Option<SearchWhere>) -> NapiResult<ResolvedWhere> {
     let resolved = value.map_or_else(ResolvedWhere::default, |value| ResolvedWhere {
         types: nonempty_set(value.types),
         tags_any: nonempty_set(value.tags_any),
+        bundles_any: value.bundles_any,
         statuses: nonempty_set(value.statuses),
         trust_tiers: nonempty_set(value.trust_tiers),
         stale: value.stale,
@@ -611,6 +641,7 @@ fn parse_search_options(options: Option<Object<'_>>) -> NapiResult<Option<Search
         &[
             "types",
             "tagsAny",
+            "bundlesAny",
             "statuses",
             "trustTiers",
             "stale",
@@ -987,6 +1018,21 @@ fn build_filter_query(
     }
     if let Some(values) = &filter.tags_any {
         clauses.push(exact_values_query(fields.tag_exact, values));
+    }
+    if let Some(BundleIds(ids)) = &filter.bundles_any {
+        if ids.is_empty() {
+            return Some(Box::new(EmptyQuery));
+        }
+        // The indexed documentId is one raw term. In lexicographic byte order
+        // ["bundle/", "bundle0") matches exactly the first component, including
+        // nested paths, since '/' is immediately before '0' in ASCII.
+        let bundles = ids.iter().map(|id| {
+            Box::new(InvertedIndexRangeQuery::new(
+                Bound::Included(Term::from_field_text(fields.document_id, &format!("{id}/"))),
+                Bound::Excluded(Term::from_field_text(fields.document_id, &format!("{id}0"))),
+            )) as Box<dyn Query>
+        });
+        clauses.push(Box::new(BooleanQuery::union(bundles.collect())));
     }
     if let Some(values) = &filter.statuses {
         clauses.push(exact_values_query(fields.status, values));
@@ -2585,6 +2631,7 @@ mod tests {
         SearchWhere {
             types: None,
             tags_any: None,
+            bundles_any: None,
             statuses: None,
             trust_tiers: None,
             stale: None,
