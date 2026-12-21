@@ -363,6 +363,7 @@ pub(super) fn test_pause(root: &Path, point: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn reader_does_not_create_root_or_missing_lease() {
@@ -435,7 +436,12 @@ mod tests {
         drop(lease1);
         assert!(!FileExt::try_lock_exclusive(&exclusive).unwrap());
         drop(lease2);
-        assert!(FileExt::try_lock_exclusive(&exclusive).unwrap());
+        // A concurrent subprocess spawn can hold the close-on-exec lease until exec.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !FileExt::try_lock_exclusive(&exclusive).unwrap() {
+            assert!(Instant::now() < deadline, "reader lease did not release");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(writer);
         assert_eq!(open_leased(temp.path()).unwrap().0, second);
     }
@@ -490,7 +496,6 @@ mod tests {
     #[test]
     fn process_exit_releases_os_locks() {
         use std::process::{Child, Command, Stdio};
-        use std::time::{Duration, Instant};
         struct Holder(Child);
         impl Drop for Holder {
             fn drop(&mut self) {
