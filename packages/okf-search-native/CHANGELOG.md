@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/robhowley/okf-search/compare/okf-search-native-v0.9.0...okf-search-native-v0.10.0) (2026-12-21)
+
+
+### Features
+
+* **okf-search-native:** filter search by bundle identity ([#114](https://github.com/robhowley/okf-search/issues/114)) ([654973b](https://github.com/robhowley/okf-search/commit/654973bf2bfcfe3be04148e23d128540703fa1df))
+
 ## [0.9.0](https://github.com/robhowley/okf-search/compare/okf-search-native-v0.8.0...okf-search-native-v0.9.0) (2026-12-08)
 
 
