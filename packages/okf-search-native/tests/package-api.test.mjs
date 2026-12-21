@@ -59,6 +59,18 @@ function isInvalidSearchOptions(error) {
     error.message.startsWith("[ERR_OKF_INVALID_SEARCH_OPTIONS]");
 }
 
+test("prepared bundle filtering uses the literal document ID, not the stored path", () => {
+  const { NativeOkfSearch } = require("okf-search-native/prepared");
+  const document = { ...preparedDocument("�/item", "needle"), path: "other/item.md" };
+  const index = NativeOkfSearch.fromPrepared([document]);
+  const search = (bundlesAny) => index.search("needle", { where: { bundlesAny } });
+  assert.deepEqual(search(["�"]), index.search("needle"));
+  assert.equal(search(["�"])[0].documentId, document.documentId);
+  assert.deepEqual(search(["other"]), []);
+  assert.deepEqual(search([]), []);
+  assert.throws(() => search(["\uD800"]), isInvalidSearchOptions);
+});
+
 test("manifest exposes only the friendly root and prepared binding", async () => {
   const manifest = await readJson(join(packageRoot, "package.json"));
 

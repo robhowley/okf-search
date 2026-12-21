@@ -136,6 +136,66 @@ test("persistent, RAM and snapshot search share ranks, filters, snippets and mat
   }
 });
 
+test("bundle membership excludes stronger hits before the limit without changing survivor scores", async (t) => {
+  const { root, writer, reader } = await fixture(t);
+  const bundle = "Ops.[雪]😀";
+  const target = `${bundle}/nested/target`;
+  const inputs = [
+    doc(`${target}.md`, "needle retrieval\n\n## Follow-up\nneedle", "type: note\ntags: [kept]"),
+    doc(`${bundle}/guide.md`, "needle retrieval", "type: guide"),
+    doc(`${bundle}.md`, "needle retrieval"),
+    doc(`${bundle}0/neighbor.md`, "needle retrieval"),
+    doc(`${bundle.toLowerCase()}/neighbor.md`, "needle retrieval"),
+    doc(`parent/${bundle}/neighbor.md`, "needle retrieval"),
+    ...Array.from({ length: 40 }, (_, i) =>
+      doc(`other/${i}.md`, "needle retrieval", "type: note\ntitle: needle retrieval\ntags: [kept]")),
+  ];
+  const ram = api.createOkfSearch(inputs);
+  const cachePath = join(root, "scoped.okf");
+  await ram.save(cachePath);
+  const snapshot = await api.openOkf(join(root, "absent-source"), { cachePath });
+  await writer.applyBatch(inputs.map(upsert));
+  const pinned = await reader();
+  for (const handle of [ram, snapshot, pinned]) {
+    const scope = { bundlesAny: [bundle] };
+    const unscoped = handle.search("needle retrieval", { limit: 100 });
+    assert.ok(unscoped.findIndex((hit) => hit.documentId === target) >= 40);
+    assert.deepEqual(
+      handle.search("needle retrieval", { limit: 1, where: { ...scope, types: ["note"], tagsAny: ["kept"] } }),
+      [unscoped.find((hit) => hit.documentId === target)],
+    );
+    assert.deepEqual(
+      handle.search("needle retrieval", { where: { ...scope, types: ["guide"] } }),
+      unscoped.filter((hit) => hit.documentId === `${bundle}/guide`),
+    );
+    assert.deepEqual(handle.search("needle", { where: { ...scope, tagsAny: ["absent"] } }), []);
+    for (const bundlesAny of [[], ["unknown"], ["Ops"]]) {
+      assert.deepEqual(handle.search("needle", { where: { bundlesAny } }), []);
+    }
+    const fuzzy = { fuzzy: 0.2, match: "all", limit: 100 };
+    const expected = handle.search("needle rexrieval", fuzzy)
+      .filter((hit) => hit.documentId.startsWith(`${bundle}/`) || hit.documentId.startsWith("other/"));
+    assert.equal(expected.length, 42);
+    assert.deepEqual(
+      handle.search("needle rexrieval", { ...fuzzy, where: { bundlesAny: ["other", bundle, "unknown", bundle] } }),
+      expected,
+    );
+    for (const bundlesAny of [[""], ["foo/bar"], ["\0"], ["\uD800"], [1], "other", null]) {
+      assert.throws(() => handle.search("needle", { where: { bundlesAny } }), TypeError);
+    }
+  }
+
+  const scopedIds = (handle) => handle.search("needle", { where: { bundlesAny: [bundle] } })
+    .map((hit) => hit.documentId).sort();
+  const currentIds = scopedIds(pinned);
+  await writer.applyBatch([{ type: "remove", documentId: target }, upsert(doc(`${bundle}/new.md`, "needle"))]);
+  assert.deepEqual(scopedIds(pinned), currentIds);
+  const fresh = await reader();
+  assert.deepEqual(scopedIds(fresh), [`${bundle}/guide`, `${bundle}/new`]);
+  await pinned.refresh();
+  assert.deepEqual(scopedIds(pinned), scopedIds(fresh));
+});
+
 test("raw validation rejects atomically and leaves writer usable", async (t) => {
   const { root, writer, reader } = await fixture(t);
   const initial = doc("kept.md", "original");

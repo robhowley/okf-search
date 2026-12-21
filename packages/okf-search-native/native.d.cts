@@ -162,6 +162,7 @@ export interface SearchOptions {
 export interface SearchWhere {
   types?: Array<string>
   tagsAny?: Array<string>
+  bundlesAny?: Array<string>
   statuses?: Array<"draft" | "stable" | "deprecated">
   trustTiers?: Array<"unverified" | "machine-confirmed" | "human-reviewed">
   stale?: boolean

@@ -20,6 +20,7 @@ type PublicField = typeof PUBLIC_FIELDS[number];
 const FILTER_NAMES = [
   "types",
   "tagsAny",
+  "bundlesAny",
   "statuses",
   "trustTiers",
   "stale",
@@ -287,6 +288,16 @@ function validateWhere(
       (entry): entry is string =>
         typeof entry === "string",
       "options.where.tagsAny must contain only strings",
+    );
+  }
+
+  if (Object.hasOwn(object, "bundlesAny")) {
+    where.bundlesAny = validateFilterArray(
+      object.bundlesAny,
+      "bundlesAny",
+      (entry): entry is string =>
+        typeof entry === "string" && entry.length > 0 && !/[/\0\uD800-\uDFFF]/u.test(entry),
+      "options.where.bundlesAny must contain nonempty Unicode strings without '/' or NUL",
     );
   }
 

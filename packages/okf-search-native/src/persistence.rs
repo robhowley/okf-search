@@ -914,6 +914,7 @@ mod tests {
             where_filter: Some(SearchWhere {
                 types: Some(vec!["concept".into()]),
                 tags_any: Some(vec!["persistence".into()]),
+                bundles_any: None,
                 statuses: Some(vec!["draft".into()]),
                 trust_tiers: Some(vec!["unverified".into()]),
                 stale: Some(true),
